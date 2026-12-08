@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 )
@@ -178,6 +179,13 @@ func sameOpaqueFramer(a, b OpaqueFamilyFramer) bool {
 	sb, okB := b.(*specOpaqueFramer)
 	if okA && okB {
 		return sa.spec == sb.spec
+	}
+	if a == nil || b == nil {
+		return a == b
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
 	}
 	return a == b
 }

@@ -228,4 +228,26 @@ func TestOpaqueFramerValidationAndConflictingReregistration(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected conflicting framer re-registration to fail")
 	}
+
+	// Uncomparable custom framer implementation must return error (not panic) on re-registration.
+	famUnc := NewFamily(AFI_IP, 226)
+	uf1 := sliceOpaqueFramer{1, 2}
+	uf2 := sliceOpaqueFramer{1, 2}
+	if err := RegisterOpaqueFamily(OpaqueFamilyRegistration{
+		Family: famUnc, Name: "test_uncomp_v4", Framer: uf1,
+	}); err != nil {
+		t.Fatalf("RegisterOpaqueFamily uncomparable: %v", err)
+	}
+	defer UnregisterOpaqueFamily(famUnc)
+	if err := RegisterOpaqueFamily(OpaqueFamilyRegistration{
+		Family: famUnc, Name: "test_uncomp_v4", Framer: uf2,
+	}); err == nil {
+		t.Fatal("expected re-registering uncomparable custom framer to fail without panicking")
+	}
+}
+
+type sliceOpaqueFramer []byte
+
+func (sliceOpaqueFramer) FrameNLRI(buf []byte) (int, []byte, error) {
+	return len(buf), append([]byte(nil), buf...), nil
 }
