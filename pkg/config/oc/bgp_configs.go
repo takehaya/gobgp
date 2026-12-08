@@ -797,10 +797,13 @@ var IntToAfiSafiTypeMap = map[int]AfiSafiType{
 }
 
 func (v AfiSafiType) Validate() error {
-	if _, ok := AfiSafiTypeToIntMap[v]; !ok {
-		return fmt.Errorf("invalid AfiSafiType: %s", v)
+	if _, ok := AfiSafiTypeToIntMap[v]; ok {
+		return nil
 	}
-	return nil
+	if _, ok := bgp.LookupOpaqueFamilyByName(string(v)); ok {
+		return nil
+	}
+	return fmt.Errorf("invalid AfiSafiType: %s", v)
 }
 
 func (v AfiSafiType) ToInt() int {

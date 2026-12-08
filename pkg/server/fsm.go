@@ -875,7 +875,7 @@ func (fsm *fsm) stateChange(nextState bgp.FSMState, reason *fsmStateReason) {
 			state.PeerRestartTime = cap.Time
 
 			for _, t := range cap.Tuples {
-				n := bgp.AddressFamilyNameMap[bgp.NewFamily(t.AFI, t.SAFI)]
+				n := bgp.NewFamily(t.AFI, t.SAFI).String()
 				for i, a := range conf.AfiSafis {
 					if string(a.Config.AfiSafiName) == n {
 						conf.AfiSafis[i].MpGracefulRestart.State.Enabled = true
@@ -894,7 +894,7 @@ func (fsm *fsm) stateChange(nextState bgp.FSMState, reason *fsmStateReason) {
 			conf.GracefulRestart.State.LongLivedEnabled = true
 			cap := llgr[len(llgr)-1].(*bgp.CapLongLivedGracefulRestart)
 			for _, t := range cap.Tuples {
-				n := bgp.AddressFamilyNameMap[bgp.NewFamily(t.AFI, t.SAFI)]
+				n := bgp.NewFamily(t.AFI, t.SAFI).String()
 				for i, a := range conf.AfiSafis {
 					if string(a.Config.AfiSafiName) == n {
 						conf.AfiSafis[i].LongLivedGracefulRestart.State.Enabled = true

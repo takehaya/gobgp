@@ -11829,6 +11829,9 @@ func (f Family) String() string {
 	if n, y := AddressFamilyNameMap[f]; y {
 		return n
 	}
+	if reg, ok := LookupOpaqueFamily(f); ok {
+		return reg.Name
+	}
 	return fmt.Sprintf("UnknownFamily(%d)", f)
 }
 
@@ -11922,6 +11925,9 @@ var AddressFamilyValueMap = map[string]Family{
 func GetFamily(name string) (Family, error) {
 	if v, ok := AddressFamilyValueMap[name]; ok {
 		return v, nil
+	}
+	if reg, ok := LookupOpaqueFamilyByName(name); ok {
+		return reg.Family, nil
 	}
 	return Family(0), fmt.Errorf("%s isn't a valid route family name", name)
 }
@@ -12043,6 +12049,13 @@ func NLRIFromSlice(family Family, buf []byte, options ...*MarshallingOption) (nl
 		}
 		return nlri, nil
 	default:
+		if _, ok := LookupOpaqueFamily(family); ok {
+			nlri := &PluginOpaqueNLRI{Family: family}
+			if err := nlri.decodeFromBytes(buf, options...); err != nil {
+				return nil, err
+			}
+			return nlri, nil
+		}
 		err = fmt.Errorf("unknown route family. AFI: %d, SAFI: %d", family.Afi(), family.Safi())
 	}
 	return nlri, err

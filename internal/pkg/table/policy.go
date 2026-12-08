@@ -5071,7 +5071,7 @@ func ToStatementApi(s *oc.Statement) *api.Statement {
 	if s.Conditions.BgpConditions.AfiSafiInList != nil {
 		afiSafiIn := make([]*api.Family, 0)
 		for _, afiSafiType := range s.Conditions.BgpConditions.AfiSafiInList {
-			if mapped, ok := bgp.AddressFamilyValueMap[string(afiSafiType)]; ok {
+			if mapped, err := bgp.GetFamily(string(afiSafiType)); err == nil {
 				afiSafiIn = append(afiSafiIn, &api.Family{Afi: api.Family_Afi(mapped.Afi()), Safi: api.Family_Safi(mapped.Safi())})
 			}
 		}

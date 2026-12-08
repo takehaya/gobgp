@@ -1711,6 +1711,8 @@ func newAfiSafiInConditionFromApiStruct(a []*api.Family) (*table.AfiSafiInCondit
 		rf := bgp.NewFamily(uint16(aType.Afi), uint8(aType.Safi))
 		if configType, ok := bgp.AddressFamilyNameMap[rf]; ok {
 			afiSafiTypes = append(afiSafiTypes, oc.AfiSafiType(configType))
+		} else if reg, ok := bgp.LookupOpaqueFamily(rf); ok {
+			afiSafiTypes = append(afiSafiTypes, oc.AfiSafiType(reg.Name))
 		} else {
 			return nil, fmt.Errorf("unknown afi-safi-in type value: %v", aType)
 		}

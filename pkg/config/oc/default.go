@@ -50,6 +50,7 @@ func neighborConfiguredFields(c *Neighbor) (any, bool) {
 }
 
 func defaultAfiSafi(typ AfiSafiType, enable bool) AfiSafi {
+	fam, _ := bgp.GetFamily(string(typ))
 	return AfiSafi{
 		Config: AfiSafiConfig{
 			AfiSafiName: typ,
@@ -57,7 +58,7 @@ func defaultAfiSafi(typ AfiSafiType, enable bool) AfiSafi {
 		},
 		State: AfiSafiState{
 			AfiSafiName: typ,
-			Family:      bgp.AddressFamilyValueMap[string(typ)],
+			Family:      fam,
 		},
 	}
 }

@@ -3076,9 +3076,13 @@ func (s *BgpServer) updatePath(vrfId string, pathList []*table.Path) error {
 // never receives a route costs a few hundred bytes, so there is no reason to
 // restrict the set.
 func locRibFamilies() []bgp.Family {
-	l := make([]bgp.Family, 0, len(bgp.AddressFamilyNameMap))
+	opaque := bgp.RegisteredOpaqueFamilies()
+	l := make([]bgp.Family, 0, len(bgp.AddressFamilyNameMap)+len(opaque))
 	for f := range bgp.AddressFamilyNameMap {
 		l = append(l, f)
+	}
+	for _, reg := range opaque {
+		l = append(l, reg.Family)
 	}
 	slices.Sort(l)
 	return l
