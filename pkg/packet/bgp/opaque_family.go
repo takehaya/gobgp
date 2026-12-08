@@ -50,10 +50,17 @@ type specOpaqueFramer struct {
 	spec OpaqueFramingSpec
 }
 
+// MaxOpaqueNLRILen bounds operator-configured opaque framing parameters so
+// length arithmetic cannot overflow on malformed specifications.
+const MaxOpaqueNLRILen = 4096
+
 // NewOpaqueFramer validates spec and returns an OpaqueFamilyFramer.
 func NewOpaqueFramer(spec OpaqueFramingSpec) (OpaqueFamilyFramer, error) {
 	if spec.FixedLen < 0 || spec.HeaderBeforeLen < 0 || spec.KeyBytes < 0 {
 		return nil, errors.New("opaque framer: negative framing parameter")
+	}
+	if spec.FixedLen > MaxOpaqueNLRILen || spec.HeaderBeforeLen > MaxOpaqueNLRILen || spec.KeyBytes > MaxOpaqueNLRILen {
+		return nil, fmt.Errorf("opaque framer: framing parameter exceeds maximum %d", MaxOpaqueNLRILen)
 	}
 	if spec.FixedLen > 0 {
 		if spec.HeaderBeforeLen != 0 || spec.LengthFieldLen != 0 {
@@ -68,8 +75,8 @@ func NewOpaqueFramer(spec OpaqueFramingSpec) (OpaqueFamilyFramer, error) {
 		return nil, fmt.Errorf("opaque framer: length_field_len must be 1 or 2 when fixed_len is 0 (got %d)", spec.LengthFieldLen)
 	}
 	hdrLen := spec.HeaderBeforeLen + spec.LengthFieldLen
-	if spec.KeyBytes != 0 && spec.KeyBytes < hdrLen {
-		return nil, fmt.Errorf("opaque framer: key_bytes (%d) must be 0 or >= header+length (%d)", spec.KeyBytes, hdrLen)
+	if spec.KeyBytes != 0 && (spec.KeyBytes < hdrLen || spec.KeyBytes <= spec.LengthFieldLen) {
+		return nil, fmt.Errorf("opaque framer: key_bytes (%d) must be 0 or >= header+length (%d) with non-empty key", spec.KeyBytes, hdrLen)
 	}
 	return &specOpaqueFramer{spec: spec}, nil
 }
@@ -151,11 +158,10 @@ func RegisterOpaqueFamily(reg OpaqueFamilyRegistration) error {
 	opaqueFamiliesMu.Lock()
 	defer opaqueFamiliesMu.Unlock()
 	if cur, ok := opaqueFamiliesByCode[reg.Family]; ok {
-		if cur.Name != reg.Name || cur.IsVPN != reg.IsVPN {
-			return fmt.Errorf("opaque family %q: AFI=%d SAFI=%d already registered as %q",
+		if cur.Name != reg.Name || cur.IsVPN != reg.IsVPN || !sameOpaqueFramer(cur.Framer, reg.Framer) {
+			return fmt.Errorf("opaque family %q: AFI=%d SAFI=%d already registered with different definition (%q)",
 				reg.Name, reg.Family.Afi(), reg.Family.Safi(), cur.Name)
 		}
-		opaqueFamiliesByCode[reg.Family] = reg
 		return nil
 	}
 	if other, ok := opaqueFamiliesByName[reg.Name]; ok && other != reg.Family {
@@ -165,6 +171,15 @@ func RegisterOpaqueFamily(reg OpaqueFamilyRegistration) error {
 	opaqueFamiliesByCode[reg.Family] = reg
 	opaqueFamiliesByName[reg.Name] = reg.Family
 	return nil
+}
+
+func sameOpaqueFramer(a, b OpaqueFamilyFramer) bool {
+	sa, okA := a.(*specOpaqueFramer)
+	sb, okB := b.(*specOpaqueFramer)
+	if okA && okB {
+		return sa.spec == sb.spec
+	}
+	return a == b
 }
 
 // UnregisterOpaqueFamily removes a previously registered opaque family.

@@ -165,3 +165,67 @@ func TestOpaqueFamilyFramingAndWireRoundTrip(t *testing.T) {
 		t.Fatalf("decoded unreach NLRI mismatch: %#v", decodedUnreach.Value[0].NLRI)
 	}
 }
+
+func TestOpaqueFramerValidationAndConflictingReregistration(t *testing.T) {
+	// Rejects empty RouteKey when HeaderBeforeLen==0 and KeyBytes==LengthFieldLen.
+	if _, err := NewOpaqueFramer(OpaqueFramingSpec{
+		HeaderBeforeLen: 0,
+		LengthFieldLen:  1,
+		KeyBytes:        1,
+	}); err == nil {
+		t.Fatal("expected empty RouteKey TLV spec (HeaderBeforeLen=0, KeyBytes=LengthFieldLen) to fail")
+	}
+	if _, err := NewOpaqueFramer(OpaqueFramingSpec{
+		HeaderBeforeLen: 0,
+		LengthFieldLen:  2,
+		KeyBytes:        2,
+	}); err == nil {
+		t.Fatal("expected empty RouteKey 2-byte-length TLV spec to fail")
+	}
+	// Rejects oversized parameters that could overflow HeaderBeforeLen + LengthFieldLen.
+	if _, err := NewOpaqueFramer(OpaqueFramingSpec{
+		HeaderBeforeLen: MaxOpaqueNLRILen + 1,
+		LengthFieldLen:  1,
+	}); err == nil {
+		t.Fatal("expected oversized HeaderBeforeLen to fail")
+	}
+	if _, err := NewOpaqueFramer(OpaqueFramingSpec{
+		FixedLen: MaxOpaqueNLRILen + 1,
+	}); err == nil {
+		t.Fatal("expected oversized FixedLen to fail")
+	}
+
+	// Rejects re-registering an existing family with a different framer spec.
+	fam := NewFamily(AFI_IP, 222)
+	f1, err := NewOpaqueFramer(OpaqueFramingSpec{FixedLen: 8, KeyBytes: 4})
+	if err != nil {
+		t.Fatalf("NewOpaqueFramer f1: %v", err)
+	}
+	f2, err := NewOpaqueFramer(OpaqueFramingSpec{FixedLen: 8, KeyBytes: 6})
+	if err != nil {
+		t.Fatalf("NewOpaqueFramer f2: %v", err)
+	}
+	if err := RegisterOpaqueFamily(OpaqueFamilyRegistration{
+		Family: fam, Name: "test_rereg_v4", Framer: f1,
+	}); err != nil {
+		t.Fatalf("initial RegisterOpaqueFamily: %v", err)
+	}
+	defer UnregisterOpaqueFamily(fam)
+
+	// Identical re-registration is idempotent.
+	f1Dup, err := NewOpaqueFramer(OpaqueFramingSpec{FixedLen: 8, KeyBytes: 4})
+	if err != nil {
+		t.Fatalf("NewOpaqueFramer f1Dup: %v", err)
+	}
+	if err := RegisterOpaqueFamily(OpaqueFamilyRegistration{
+		Family: fam, Name: "test_rereg_v4", Framer: f1Dup,
+	}); err != nil {
+		t.Fatalf("identical re-registration should succeed: %v", err)
+	}
+	// Conflicting framer must be rejected.
+	if err := RegisterOpaqueFamily(OpaqueFamilyRegistration{
+		Family: fam, Name: "test_rereg_v4", Framer: f2,
+	}); err == nil {
+		t.Fatal("expected conflicting framer re-registration to fail")
+	}
+}
