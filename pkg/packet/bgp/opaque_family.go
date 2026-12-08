@@ -183,8 +183,8 @@ func sameOpaqueFramer(a, b OpaqueFamilyFramer) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	if ta != tb || !ta.Comparable() {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
 		return false
 	}
 	return a == b

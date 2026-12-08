@@ -244,10 +244,32 @@ func TestOpaqueFramerValidationAndConflictingReregistration(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected re-registering uncomparable custom framer to fail without panicking")
 	}
+
+	// Comparable struct type holding an uncomparable dynamic interface value must also not panic.
+	famNested := NewFamily(AFI_IP, 227)
+	nf1 := nestedAnyOpaqueFramer{state: []byte{1}}
+	nf2 := nestedAnyOpaqueFramer{state: []byte{1}}
+	if err := RegisterOpaqueFamily(OpaqueFamilyRegistration{
+		Family: famNested, Name: "test_nested_uncomp_v4", Framer: nf1,
+	}); err != nil {
+		t.Fatalf("RegisterOpaqueFamily nested uncomparable: %v", err)
+	}
+	defer UnregisterOpaqueFamily(famNested)
+	if err := RegisterOpaqueFamily(OpaqueFamilyRegistration{
+		Family: famNested, Name: "test_nested_uncomp_v4", Framer: nf2,
+	}); err == nil {
+		t.Fatal("expected re-registering nested-any uncomparable custom framer to fail without panicking")
+	}
 }
 
 type sliceOpaqueFramer []byte
 
 func (sliceOpaqueFramer) FrameNLRI(buf []byte) (int, []byte, error) {
+	return len(buf), append([]byte(nil), buf...), nil
+}
+
+type nestedAnyOpaqueFramer struct{ state any }
+
+func (nestedAnyOpaqueFramer) FrameNLRI(buf []byte) (int, []byte, error) {
 	return len(buf), append([]byte(nil), buf...), nil
 }
