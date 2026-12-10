@@ -138,9 +138,27 @@ func (l *TCPListener) acceptLoop() {
 
 // avoid mapped IPv6 address
 func NewTCPListener(logger *slog.Logger, address string, port uint32, bindToDev string, connChan chan net.Conn) (*TCPListener, error) {
+	return NewTCPListenerWithControl(logger, address, port, bindToDev, connChan, nil)
+}
+
+// NewTCPListenerWithControl is NewTCPListener with one more step on the
+// socket before it is bound and starts listening: control, unless nil. An
+// error from control fails the listener. Socket options that must be in place
+// before the first connection is accepted, such as authentication keys, go
+// there: the kernel completes handshakes as soon as the socket listens.
+func NewTCPListenerWithControl(logger *slog.Logger, address string, port uint32, bindToDev string, connChan chan net.Conn, control func(c syscall.RawConn) error) (*TCPListener, error) {
 	proto := extractProtoFromAddress(address)
+	baseControl := listenControl(logger, bindToDev)
 	config := net.ListenConfig{
-		Control: listenControl(logger, bindToDev),
+		Control: func(network, address string, c syscall.RawConn) error {
+			if err := baseControl(network, address, c); err != nil {
+				return err
+			}
+			if control != nil {
+				return control(c)
+			}
+			return nil
+		},
 	}
 
 	// Since 1.24, Go stdlib enables MPTCP for listeners by default. This
