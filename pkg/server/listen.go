@@ -66,7 +66,10 @@ func (s *BgpServer) openListeners(port int32, control func(addr string) func(sys
 // than after a refused connection. Adding the neighbors first and listening
 // only then removes that window.
 //
-// Calling it again with the port the server listens on does nothing. It is an
+// If the TCP-AO keys of a neighbor cannot be installed, no listener is opened
+// and the error is returned, as AddPeer returns it for a listener that is
+// already open. Calling it again with the port the server listens on does
+// nothing. It is an
 // error to call it with another port, or on a server that is not started or
 // has been stopped.
 func (s *BgpServer) StartListening(ctx context.Context, port int32) error {

@@ -24,28 +24,33 @@ import (
 )
 
 // openListenersWithConfiguredKeys opens the listeners, then installs the
-// keys of the configured neighbors on them.
+// keys of the configured neighbors on them. If a TCP-AO key cannot be
+// installed, the listeners are closed again and the error returned.
 func (s *BgpServer) openListenersWithConfiguredKeys(port int32) error {
+	before := len(s.listeners)
 	if err := s.openListeners(port, nil); err != nil {
 		return err
 	}
-	s.addConfiguredAuthKeysToListeners()
+	if err := s.addConfiguredAuthKeysToListeners(); err != nil {
+		for _, l := range s.listeners[before:] {
+			l.Close()
+		}
+		s.listeners = s.listeners[:before]
+		s.acceptCh = nil
+		return err
+	}
 	return nil
 }
 
 // addConfiguredAuthKeysToListeners installs on the listeners the keys that
 // addNeighbor and AddDynamicNeighbor install on a listener that is already
-// open when the neighbor is added. The neighbors are configured already, so a
-// key that cannot be installed is logged rather than returned, and the
-// connections of that neighbor then fail its authentication.
-func (s *BgpServer) addConfiguredAuthKeysToListeners() {
+// open when the neighbor is added. As there, a TCP-AO key that cannot be
+// installed is an error and a TCP-MD5 password that cannot be set is logged.
+func (s *BgpServer) addConfiguredAuthKeysToListeners() error {
 	for addr, peer := range s.neighborMap {
 		conf := peer.fsm.pConf.ReadOnly()
 		if err := s.addAuthKeysToListeners(s.listListeners(addr.String()), addr, conf, peer.fsm.tcpAoKeyBinding.Load()); err != nil {
-			s.logger.Warn("failed to install the authentication keys of a neighbor on the listeners",
-				slog.String("Topic", "Peer"),
-				slog.String("Key", addr.String()),
-				slog.String("Err", err.Error()))
+			return err
 		}
 	}
 	for _, pg := range s.peerGroupMap {
@@ -68,4 +73,5 @@ func (s *BgpServer) addConfiguredAuthKeysToListeners() {
 			}
 		}
 	}
+	return nil
 }
