@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2987,6 +2988,148 @@ func TestFSMHandlerEstablished_NewConnection(t *testing.T) {
 				msg, err := bgp.ParseBGPMessage(b)
 				require.NoError(t, err)
 				assert.NotEqual(t, uint8(bgp.BGP_MSG_NOTIFICATION), msg.Header.Type)
+			}
+		})
+	}
+}
+
+// closeRecorder records that its side closed the connection.
+type closeRecorder struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// The session is established on our connection, and the peer opens another
+// one. The first of these decides: the peer closes it (a connection collision,
+// RFC 4271 Section 6.8, the session stays), the old connection ends, the hold
+// timer expires, or the peer keeps it open (a restart, RFC 4724 Section 4.2,
+// active() takes it).
+func TestFSMHandlerEstablished_HeldConnection(t *testing.T) {
+	serialize := func(m *bgp.BGPMessage) []byte {
+		b, err := m.Serialize()
+		require.NoError(t, err)
+		return b
+	}
+	open := serialize(grOpen(t))
+	collision := serialize(bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION, nil))
+	hardReset := serialize(bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_HARD_RESET, nil))
+	closeNew := func(_, remote net.Conn) { remote.Close() }
+	nothing := func(_, _ net.Conn) {}
+	sendOld := func(b []byte) func(old, _ net.Conn) {
+		return func(old, _ net.Conn) { _, _ = old.Write(b) }
+	}
+
+	tests := []struct {
+		name     string
+		sent     []byte
+		holdTime float64
+		wait     time.Duration
+		event    func(old, remote net.Conn)
+		state    bgp.FSMState // Established: the session stays
+		reason   fsmStateReasonType
+	}{
+		{"closed by the peer", nil, 90, time.Minute, closeNew, bgp.BGP_FSM_ESTABLISHED, 0},
+		{"closed by the peer with Cease", slices.Concat(open, collision), 90, time.Minute, closeNew, bgp.BGP_FSM_ESTABLISHED, 0},
+		{"kept open", open, 90, 200 * time.Millisecond, nothing, bgp.BGP_FSM_ACTIVE, fsmNewConnection},
+		{"old connection fails", open, 90, time.Minute, func(old, _ net.Conn) { old.Close() }, bgp.BGP_FSM_ACTIVE, fsmReadFailed},
+		{"hold timer expires", open, 1, time.Minute, nothing, bgp.BGP_FSM_ACTIVE, fsmHoldTimerExpired},
+		{"graceful NOTIFICATION on the old connection", open, 90, time.Minute, sendOld(collision), bgp.BGP_FSM_ACTIVE, fsmNotificationRecv},
+		{"Hard Reset on the old connection", open, 90, time.Minute, sendOld(hardReset), bgp.BGP_FSM_IDLE, fsmHardReset},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, h, m := grFirstSession(t)
+			p.fsm.recvOpen = grOpen(t, bgp.NewCapGracefulRestart(false, true, 120, []*bgp.CapGracefulRestartTuple{
+				bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+			}))
+			p.fsm.newConnWait = tt.wait
+			conf := p.fsm.pConf.ReadCopy()
+			// The port of the peer in the mock connection: we opened it.
+			conf.Transport.Config.RemotePort = 10179
+			p.fsm.pConf.Update(&conf)
+			p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+			conf = p.fsm.pConf.ReadCopy()
+			conf.Timers.State.NegotiatedHoldTime = tt.holdTime
+			p.fsm.pConf.Update(&conf)
+
+			type result struct {
+				state  bgp.FSMState
+				reason *fsmStateReason
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ch := make(chan result, 1)
+			go func() {
+				state, reason := h.established(ctx)
+				ch <- result{state, reason}
+			}()
+
+			pass := func() (*closeRecorder, net.Conn) {
+				local, remote := net.Pipe()
+				t.Cleanup(func() { remote.Close() })
+				conn := &closeRecorder{Conn: local}
+				select {
+				case p.fsm.connCh <- conn:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the FSM does not take the connection")
+				}
+				return conn, remote
+			}
+			conn, remote := pass()
+			if len(tt.sent) > 0 {
+				// The write returns when the FSM has read all of it.
+				remote.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_, err := remote.Write(tt.sent)
+				require.NoError(t, err)
+			}
+			if tt.state == bgp.BGP_FSM_ESTABLISHED {
+				// One more connection does not replace the held one.
+				other, _ := pass()
+				require.Eventually(t, other.closed.Load, 5*time.Second, time.Millisecond)
+				require.False(t, conn.closed.Load())
+			}
+			tt.event(m.remote, remote)
+
+			if tt.state == bgp.BGP_FSM_ESTABLISHED {
+				require.Eventually(t, conn.closed.Load, 5*time.Second, time.Millisecond)
+				require.Never(t, func() bool { return len(ch) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+				_, err := m.Write([]byte{0})
+				require.NoError(t, err)
+				cancel()
+				<-ch
+				return
+			}
+
+			select {
+			case r := <-ch:
+				require.Equal(t, tt.state, r.state)
+				require.Equal(t, tt.reason, r.reason.Type)
+			case <-time.After(5 * time.Second):
+				t.Fatal("established() did not return")
+			}
+			if tt.state == bgp.BGP_FSM_IDLE {
+				require.True(t, conn.closed.Load())
+				require.Empty(t, p.fsm.connCh)
+				return
+			}
+			select {
+			case c := <-p.fsm.connCh:
+				// What the peer sent before is read first. No read
+				// deadline is left on the connection.
+				go func() {
+					_, _ = remote.Write([]byte("more"))
+					remote.Close()
+				}()
+				b, err := io.ReadAll(c)
+				require.NoError(t, err)
+				require.Equal(t, append(slices.Clone(tt.sent), "more"...), b)
+			default:
+				t.Fatal("the new connection is not passed to active()")
 			}
 		})
 	}

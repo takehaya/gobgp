@@ -68,6 +68,14 @@ BGP neighbor is 10.0.255.1, remote AS 65001
     Accepted:               0
 ```
 
+A helper speaker may not notice that the old TCP connection is gone when the
+peer restarts. So when graceful restart is negotiated for one or more address
+families and the peer opens a new connection while the session is established,
+GoBGP takes it as a restart of the peer, and the new connection replaces the
+old one. The exception is a session on a connection that GoBGP opened: the peer
+may have connected at the same time. GoBGP then waits for up to 5 seconds. If
+the peer closes the new connection by then, the session stays as it is.
+
 ## Restarting speaker
 
 To support restarting speaker behavior, try the configuration below.

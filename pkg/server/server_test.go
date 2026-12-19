@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -5280,6 +5281,148 @@ func TestIdleLeftAtOnceWithOutgoingConn(t *testing.T) {
 	_, err = out.Write(b)
 	require.NoError(t, err)
 	w.Wait(t, 10*time.Second)
+}
+
+// tcpPair returns both ends of a TCP connection.
+func tcpPair(t *testing.T) (accepted, dialed net.Conn) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	dialed, err = net.Dial("tcp", l.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { dialed.Close() })
+	accepted, err = l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { accepted.Close() })
+	return accepted, dialed
+}
+
+// A restarting peer comes back, and both sides connect at the same time. The
+// session is established on our connection, and the peer closes its own one as
+// the loser of the collision (RFC 4271 Section 6.8). That is not another
+// restart: the session stays, and the stale routes are kept until the
+// End-of-RIB marker. If the old connection fails instead, the peer did restart
+// again: the session continues on the new connection, and the stale routes are
+// removed.
+func TestGracefulRestartConnectionCollision(t *testing.T) {
+	const (
+		asn      = 65000
+		peerAddr = "127.0.0.1"
+	)
+	cease := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION, nil)
+	open := grOpen(t, bgp.NewCapGracefulRestart(true, false, 120, []*bgp.CapGracefulRestartTuple{
+		bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+	}))
+	tests := []struct {
+		name string
+		// sent is what the peer sends on its own connection.
+		sent     []*bgp.BGPMessage
+		restarts bool
+	}{
+		{"closed before the OPEN", nil, false},
+		{"closed with Cease after the OPEN", []*bgp.BGPMessage{open, cease}, false},
+		{"the old connection fails", []*bgp.BGPMessage{open}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := startServerForRTCPeer(t, asn)
+			l, err := net.Listen("tcp", net.JoinHostPort(peerAddr, "0"))
+			require.NoError(t, err)
+			t.Cleanup(func() { l.Close() })
+			require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(20*time.Second)))
+			err = s.AddPeer(context.Background(), &api.AddPeerRequest{Peer: oc.NewPeerFromConfigStruct(&oc.Neighbor{
+				Config: oc.NeighborConfig{NeighborAddress: netip.MustParseAddr(peerAddr), PeerAs: 65001},
+				Transport: oc.Transport{Config: oc.TransportConfig{
+					RemotePort: uint16(l.Addr().(*net.TCPAddr).Port),
+				}},
+				GracefulRestart: oc.GracefulRestart{Config: oc.GracefulRestartConfig{Enabled: true, RestartTime: 120}},
+				AfiSafis: oc.AfiSafis{{
+					Config:            oc.AfiSafiConfig{AfiSafiName: oc.AFI_SAFI_TYPE_IPV4_UNICAST, Enabled: true},
+					MpGracefulRestart: oc.MpGracefulRestart{Config: oc.MpGracefulRestartConfig{Enabled: true}},
+				}},
+			})})
+			require.NoError(t, err)
+			peer := s.neighborMap[netip.MustParseAddr(peerAddr)]
+			require.NotNil(t, peer)
+
+			send := func(conn net.Conn, msgs ...*bgp.BGPMessage) {
+				for _, m := range msgs {
+					b, err := m.Serialize()
+					require.NoError(t, err)
+					_, err = conn.Write(b)
+					require.NoError(t, err)
+				}
+			}
+			// establish answers the connection that the server makes.
+			establish := func() net.Conn {
+				conn, err := l.Accept()
+				require.NoError(t, err)
+				t.Cleanup(func() { conn.Close() })
+				require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, conn).Header.Type)
+				w := newPeerStateWaiter(s, api.PeerState_SESSION_STATE_ESTABLISHED)
+				send(conn, open, bgp.NewBGPKeepAliveMessage())
+				w.Wait(t, 10*time.Second)
+				return conn
+			}
+			routes := func() (n int) {
+				err := s.ListPath(apiutil.ListPathRequest{
+					TableType: api.TableType_TABLE_TYPE_GLOBAL,
+					Family:    bgp.RF_IPv4_UC,
+				}, func(bgp.NLRI, []*apiutil.Path) { n++ })
+				require.NoError(t, err)
+				return n
+			}
+
+			nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.1.0.0/24"))
+			require.NoError(t, err)
+			nexthop, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("10.0.0.1"))
+			require.NoError(t, err)
+			conn := establish()
+			send(conn, bgp.NewBGPUpdateMessage(nil, []bgp.PathAttributeInterface{
+				bgp.NewPathAttributeOrigin(0),
+				bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65001})}),
+				nexthop,
+			}, []bgp.PathNLRI{{NLRI: nlri}}))
+			require.Eventually(t, func() bool { return routes() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+			// The peer restarts. Its route becomes stale.
+			conn.Close()
+			conn = establish()
+			require.Equal(t, 1, routes())
+
+			in, remote := tcpPair(t)
+			peer.PassConn(in)
+			require.Eventually(t, func() bool { return len(peer.fsm.connCh) == 0 }, 5*time.Second, time.Millisecond)
+			send(remote, tt.sent...)
+			if tt.restarts {
+				conn.Close()
+				require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, remote).Header.Type)
+				require.Equal(t, uint8(bgp.BGP_MSG_KEEPALIVE), readMessage(t, remote).Header.Type)
+				require.Equal(t, 0, routes())
+				send(remote, bgp.NewBGPKeepAliveMessage())
+				require.Eventually(t, func() bool {
+					return peer.fsm.pConf.ReadOnly().State.EstablishedCount == 3
+				}, 5*time.Second, 10*time.Millisecond)
+				return
+			}
+			remote.Close()
+			// The server noticed that the peer closed it.
+			require.Eventually(t, func() bool {
+				_, err := in.Write(nil)
+				return errors.Is(err, net.ErrClosed)
+			}, 5*time.Second, time.Millisecond)
+
+			require.Never(t, func() bool {
+				return routes() != 1 || peer.fsm.state.Load() != bgp.BGP_FSM_ESTABLISHED
+			}, time.Second, time.Millisecond)
+
+			// The restart ends as usual on the session that stayed.
+			send(conn, bgp.NewEndOfRib(bgp.RF_IPv4_UC))
+			require.Eventually(t, func() bool { return routes() == 0 }, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, uint32(2), peer.fsm.pConf.ReadOnly().State.EstablishedCount)
+		})
+	}
 }
 
 // The deferral timer of a deleted peer does not touch a new peer with the same
