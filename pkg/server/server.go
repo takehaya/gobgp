@@ -2356,7 +2356,8 @@ func gracefulSessionEnd(reason *fsmStateReason, state oc.GracefulRestartState) b
 		// Restart Capability has been received from the peer)."
 		//
 		// The FSM ends an established session with this reason only when
-		// the peer advertised graceful restart for one or more families.
+		// the peer advertised graceful restart for one or more families,
+		// and not for a connection collision (see heldConn).
 		return true
 	case fsmNotificationRecv:
 		// RFC 8538 Section 4: "When such a BGP speaker has received the

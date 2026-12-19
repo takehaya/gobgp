@@ -57,6 +57,10 @@ const (
 	// and connections made at the same time collide. Only the random part
 	// of the wait makes the two sides connect at different times.
 	firstConnectDelayMax = time.Second
+
+	// newConnWait is how long established() holds a new connection from
+	// the peer before it takes it as a restart of the peer. See heldConn.
+	newConnWait = 5 * time.Second
 )
 
 // firstConnectDelay returns the wait before the first connection attempt
@@ -592,7 +596,8 @@ type fsm struct {
 	outgoingConnMgr   *outgoingConnManager
 	idleHoldTime      float64 // for the current or next Idle state
 	idleHoldBackoff   float64
-	opensentHoldTime  float64 // imutable
+	opensentHoldTime  float64       // imutable
+	newConnWait       time.Duration // immutable
 	twoByteAsTrans    bool
 	isEBGP            bool
 	isConfed          bool
@@ -745,6 +750,7 @@ func newFSM(gConf *oc.Global, pConf *oc.Neighbor, state bgp.FSMState, logger *sl
 		outgoingCh:               channels.NewInfiniteChannel(),
 		connCh:                   make(chan net.Conn, 1),
 		opensentHoldTime:         float64(holdtimeOpensent),
+		newConnWait:              newConnWait,
 		idleHoldBackoff:          idleHoldTimeInitial,
 		adminStateCh:             make(chan adminStateOperation, adminStateChLen),
 		capMap:                   make(map[bgp.BGPCapabilityCode][]bgp.ParameterCapabilityInterface),
@@ -2351,6 +2357,140 @@ func (h *fsmHandler) recvMessageloop(ctx context.Context, conn net.Conn, holdtim
 	}
 }
 
+// heldConn is a connection that the peer opened while the session is
+// established on a connection that we opened. It means one of two things:
+//
+//   - The peer restarted, and we did not detect the end of the old TCP
+//     session. RFC 4724 Section 4.2 says that we "MUST treat the subsequent
+//     open connection from the peer as an indication of the termination of the
+//     old TCP session".
+//   - Both sides connected at the same time, and the session was established on
+//     our connection first. RFC 4271 Section 6.8 says: "a connection collision
+//     with an existing BGP connection that is in the Established state causes
+//     closing of the newly created connection." The peer did not restart.
+//
+// The OPEN does not tell them apart: after a restart the peer sets the Restart
+// State bit on both of its connections. But in a collision the peer has the
+// established session too, so it closes the new connection itself, while a
+// peer that restarted waits for our OPEN. So established() holds the connection
+// without an answer, and a goroutine reads from it to see whether the peer
+// closes it within newConnWait. A peer that needs longer to establish its side
+// of the session is taken for one that restarted.
+//
+// The zero value holds no connection.
+type heldConn struct {
+	conn net.Conn
+	// closed is closed when the read ended: by the peer, or by take().
+	closed chan struct{}
+	// expired fires when the peer kept the connection open long enough.
+	expired <-chan time.Time
+	// received and err are the result of the read. Read them only after
+	// closed is closed.
+	received []byte
+	err      error
+}
+
+func holdConn(conn net.Conn, wait time.Duration) *heldConn {
+	c := &heldConn{conn: conn, closed: make(chan struct{}), expired: time.After(wait)}
+	go func() {
+		defer close(c.closed)
+		// Before our OPEN, a peer sends one OPEN at most. If there is more
+		// than that, the read ends like on a closed connection.
+		c.received, c.err = io.ReadAll(io.LimitReader(conn, bgp.BGP_MAX_MESSAGE_LENGTH+1))
+	}()
+	return c
+}
+
+// take returns the connection, or nil if there is none or the peer closed it.
+// The bytes received so far are read again from the returned connection.
+func (c *heldConn) take() net.Conn {
+	if c.conn == nil {
+		return nil
+	}
+	c.conn.SetReadDeadline(time.Now())
+	<-c.closed
+	if !errors.Is(c.err, os.ErrDeadlineExceeded) {
+		return nil
+	}
+	c.conn.SetReadDeadline(time.Time{})
+	conn := &replayConn{Conn: c.conn, received: c.received}
+	c.conn = nil
+	return conn
+}
+
+// open reports whether a connection is held that the peer did not close.
+func (c *heldConn) open() bool {
+	if c.conn == nil {
+		return false
+	}
+	select {
+	case <-c.closed:
+		return false
+	default:
+		return true
+	}
+}
+
+// drop closes the connection, if any.
+func (c *heldConn) drop() {
+	if c.conn != nil {
+		c.conn.Close()
+		<-c.closed
+	}
+}
+
+// replayConn is a connection whose first bytes were already received.
+type replayConn struct {
+	net.Conn
+	received []byte
+}
+
+func (c *replayConn) Read(b []byte) (int, error) {
+	if len(c.received) > 0 {
+		n := copy(b, c.received)
+		c.received = c.received[n:]
+		return n, nil
+	}
+	return c.Conn.Read(b)
+}
+
+// SyscallConn is for the socket options.
+func (c *replayConn) SyscallConn() (syscall.RawConn, error) {
+	sc, ok := c.Conn.(syscall.Conn)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return sc.SyscallConn()
+}
+
+// sessionOnOurConn reports whether the established session runs on a
+// connection that we opened. Only then can a new connection from the peer be
+// the other half of a connection collision. A peer that connects from its own
+// BGP port is taken for one that we connected to.
+func (fsm *fsm) sessionOnOurConn() bool {
+	conf := fsm.pConf.ReadOnly()
+	if conf.Transport.Config.PassiveMode {
+		return false
+	}
+	port := uint16(bgp.BGP_PORT)
+	if conf.Transport.Config.RemotePort != 0 {
+		port = conf.Transport.Config.RemotePort
+	}
+	return conf.Transport.State.RemotePort == port
+}
+
+// passToActive queues a connection that established() received, so that
+// active() takes it. idle() would close it.
+func (fsm *fsm) passToActive(conn net.Conn) {
+	select {
+	case fsm.connCh <- conn:
+	default:
+		// Another connection from the peer is queued. active() takes that
+		// one.
+		conn.Close()
+	}
+}
+
 func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
@@ -2390,6 +2530,18 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	}
 	fsm.pConf.Update(&conf)
 	fsm.lock.Unlock()
+
+	held := &heldConn{}
+	defer func() { held.drop() }()
+	// afterGraceful returns the next state when the old connection ended and
+	// the session restarts gracefully. A held connection is the new one then.
+	afterGraceful := func() bgp.FSMState {
+		if conn := held.take(); conn != nil {
+			fsm.passToActive(conn)
+			return bgp.BGP_FSM_ACTIVE
+		}
+		return bgp.BGP_FSM_IDLE
+	}
 
 	for {
 		select {
@@ -2443,16 +2595,34 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			// logic introduced by GR." We read this as: the families in
 			// the Long-Lived Graceful Restart Capability with a nonzero
 			// Long-Lived Stale Time count too.
-			fsm.conn.Close()
-			// active() takes the connection. idle() would close it.
-			select {
-			case fsm.connCh <- conn:
-			default:
-				// Another connection from the peer is queued. active()
-				// takes that one.
-				conn.Close()
+			if !fsm.sessionOnOurConn() {
+				fsm.conn.Close()
+				fsm.passToActive(conn)
+				return bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmNewConnection, nil, nil)
 			}
-			return bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmNewConnection, nil, nil)
+			// Unless this is a connection collision. See heldConn.
+			if held.open() {
+				conn.Close()
+				fsm.logger.Warn("Closed an accepted connection", slog.String("State", fsm.state.String()))
+				break
+			}
+			// active() does this too, but the peer's OPEN is read before.
+			initializeConn(fsm, conn)
+			held.drop()
+			held = holdConn(conn, fsm.newConnWait)
+		case <-held.closed:
+			held.drop()
+			held = &heldConn{}
+			fsm.logger.Info("The peer closed its new connection, the session stays",
+				slog.String("State", fsm.state.String()))
+		case <-held.expired:
+			if conn := held.take(); conn != nil {
+				fsm.conn.Close()
+				fsm.passToActive(conn)
+				return bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmNewConnection, nil, nil)
+			}
+			// The peer closed the connection just now. The next turn of
+			// the loop handles held.closed.
 		case err := <-reasonCh:
 			fsm.conn.Close()
 			// if recv goroutine hit an error and sent to
@@ -2461,6 +2631,9 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			// ctx.Done() or keepalive timer. So let kill
 			// it now.
 			h.outgoing.In() <- err
+			if gracefulSessionEnd(&err, fsm.pConf.ReadOnly().GracefulRestart.State) {
+				return afterGraceful(), &err
+			}
 			return bgp.BGP_FSM_IDLE, &err
 		case <-holdTimer.C:
 			if processing.Load() {
@@ -2480,9 +2653,9 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 
 			m, err := fsm.sendEstablishedNotification(bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED, 0, nil))
 			if err != nil {
-				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
+				return afterGraceful(), newfsmStateReason(fsmWriteFailed, nil, nil)
 			}
-			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmHoldTimerExpired, notificationBody(m), nil)
+			return afterGraceful(), newfsmStateReason(fsmHoldTimerExpired, notificationBody(m), nil)
 		case <-holdtimerResetCh:
 			conf := fsm.pConf.ReadOnly()
 			if conf.Timers.State.NegotiatedHoldTime != 0 {
