@@ -92,8 +92,8 @@ func newDynamicPeer(g *oc.Global, neighborAddress string, pg *oc.PeerGroup, loc 
 	conf.Transport.Config.PassiveMode = true
 	// The peer group copies only the configuration. A neighbor of a group
 	// that takes part in our own graceful restart takes part too: the
-	// server adds it to the restart, or clears the state when the restart
-	// is over (restartPeerAdded).
+	// server adds it to the restart, and clears the state when its restart
+	// window ends (restartDynamicPeerAdded).
 	conf.GracefulRestart.State.LocalRestarting = pg.GracefulRestart.State.LocalRestarting
 
 	return newPeer(g, &conf, bgp.BGP_FSM_ACTIVE, loc, policy, nil, logger)
@@ -143,7 +143,10 @@ type peer struct {
 	grMu           sync.Mutex
 	grHelper       gr.Helper
 	grRestartTimer *time.Timer
-	grLLGRTimers   map[bgp.Family]*time.Timer
+	// restartStateTimer clears LocalRestarting when the restart window of
+	// the peer ends. BgpServer.restartMu protects it.
+	restartStateTimer *time.Timer
+	grLLGRTimers      map[bgp.Family]*time.Timer
 	// Route Target Membership handler after import policy (for constrained VPN distribution).
 	rtmHandler *table.RouteTargetMembershipHandler
 	// Route refresh in progress, during an established session or route refresh, this need to be atomic to avoid out of order updates

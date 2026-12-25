@@ -3173,7 +3173,8 @@ func TestHandleFSMMessage_LocalRestartDeferralTimer(t *testing.T) {
 func startedBefore(t *testing.T, s *BgpServer, d time.Duration) {
 	t.Helper()
 	require.NoError(t, s.mgmtOperation(func() error {
-		s.startedAt.Store(time.Now().Add(-d).UnixNano())
+		started := time.Now().Add(-d)
+		s.startedAt.Store(&started)
 		return nil
 	}, true))
 }
@@ -3314,8 +3315,8 @@ func TestHandleFSMMessage_LocalRestartAddedTwice(t *testing.T) {
 
 // A dynamic neighbor that took part in the restart is not waited for again
 // when it connects again: a neighbor that connects again and again would
-// hold the families back each time. It keeps LocalRestarting while the
-// restart goes on.
+// hold the families back each time. It keeps LocalRestarting for its
+// window.
 func TestHandleFSMMessage_LocalRestartDynamicAgain(t *testing.T) {
 	s := localRestartServer(t)
 	localRestartPeer(t, s, "10.0.0.2", 360)
@@ -3388,6 +3389,80 @@ func TestHandleFSMMessage_LocalRestartDynamicAfterRestart(t *testing.T) {
 			assert.False(t, s.restart.Waits(d.ID()))
 		})
 	}
+}
+
+// localRestartAPIPeer is a passive peer for ipv4-unicast with graceful
+// restart, added through the API with LocalRestarting.
+func localRestartAPIPeer(address string, adminDown bool) *api.Peer {
+	return &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: address, PeerAsn: 65001, AdminDown: adminDown},
+		Transport: &api.Transport{PassiveMode: true},
+		AfiSafis: []*api.AfiSafi{{
+			Config:            &api.AfiSafiConfig{Family: &api.Family{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST}, Enabled: true},
+			MpGracefulRestart: &api.MpGracefulRestart{Config: &api.MpGracefulRestartConfig{Enabled: true}},
+		}},
+		Timers:          &api.Timers{Config: &api.TimersConfig{HoldTime: 90}},
+		GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: 120, DeferralTime: 360, LocalRestarting: true},
+	}
+}
+
+func lookupPeer(t *testing.T, s *BgpServer, address string) *peer {
+	t.Helper()
+	var p *peer
+	require.NoError(t, s.mgmtOperation(func() error {
+		p = s.neighborMap[netip.MustParseAddr(address)]
+		return nil
+	}, true))
+	require.NotNil(t, p)
+	return p
+}
+
+// A change that adds the peer again keeps its part in our own graceful
+// restart: the caller passes the configuration, not that state.
+func TestLocalRestartKeptAcrossUpdate(t *testing.T) {
+	ctx := context.Background()
+	s := localRestartServer(t)
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: localRestartAPIPeer("10.0.0.1", false)}))
+	// Another peer keeps the restart going while 10.0.0.1 is added again.
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: localRestartAPIPeer("10.0.0.2", false)}))
+	require.True(t, s.deferred(bgp.RF_IPv4_UC))
+
+	updated := localRestartAPIPeer("10.0.0.1", false)
+	updated.GracefulRestart.LocalRestarting = false
+	updated.GracefulRestart.RestartTime = 100
+	_, err := s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: updated})
+	require.NoError(t, err)
+	p := lookupPeer(t, s, "10.0.0.1")
+	assert.True(t, localRestarting(p))
+	s.restartMu.Lock()
+	assert.True(t, s.restart.Waits(p.ID()), "the peer added again is not waited for")
+	s.restartMu.Unlock()
+
+	require.NoError(t, s.AddPeerGroup(ctx, &api.AddPeerGroupRequest{PeerGroup: &api.PeerGroup{
+		Conf:            &api.PeerGroupConf{PeerGroupName: "g", PeerAsn: 65002},
+		GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: 120, LocalRestarting: true},
+	}}))
+	_, err = s.UpdatePeerGroup(ctx, &api.UpdatePeerGroupRequest{PeerGroup: &api.PeerGroup{
+		Conf:            &api.PeerGroupConf{PeerGroupName: "g", PeerAsn: 65002},
+		GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: 100},
+	}})
+	require.NoError(t, err)
+	var groupRestarting bool
+	require.NoError(t, s.ListPeerGroup(ctx, &api.ListPeerGroupRequest{PeerGroupName: "g"}, func(pg *api.PeerGroup) {
+		groupRestarting = pg.GetGracefulRestart().GetLocalRestarting()
+	}))
+	assert.True(t, groupRestarting)
+}
+
+// A peer added shut down within its window keeps LocalRestarting until the
+// window ends, and loses it then.
+func TestLocalRestartAdminDownWindowEnds(t *testing.T) {
+	s := localRestartServer(t)
+	startedBefore(t, s, 210*time.Second-1500*time.Millisecond)
+	require.NoError(t, s.AddPeer(context.Background(), &api.AddPeerRequest{Peer: localRestartAPIPeer("10.0.0.1", true)}))
+	p := lookupPeer(t, s, "10.0.0.1")
+	require.True(t, localRestarting(p))
+	assert.Eventually(t, func() bool { return !localRestarting(p) }, 5*time.Second, 20*time.Millisecond)
 }
 
 // A peer whose session ends is not waited for any more.
