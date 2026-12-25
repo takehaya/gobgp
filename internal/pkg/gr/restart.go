@@ -40,7 +40,8 @@ import "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 //	       +---------------------------------------------------------+
 //	                       PeerEstablished with the family
 //
-// A family that was never waited for is not kept. Waiting keeps the peers
+// A family that was never waited for is kept only once it is released by a
+// session (see below). Waiting keeps the peers
 // whose End-of-RIB marker is awaited. A peer leaves the set when its marker
 // is received, when its timer expires, when the session is established
 // without the Graceful Restart Capability or with the Restart State bit, when
@@ -117,6 +118,16 @@ func (r *Restart) Restarting() bool {
 func (r *Restart) waiting() bool {
 	for _, d := range r.families {
 		if !d.released() {
+			return true
+		}
+	}
+	return false
+}
+
+// Waits reports whether peer p is waited for in some family.
+func (r *Restart) Waits(p string) bool {
+	for _, d := range r.families {
+		if _, ok := d.waiting[p]; ok {
 			return true
 		}
 	}

@@ -3263,6 +3263,54 @@ func TestLocalRestartAdminDown(t *testing.T) {
 	assert.False(t, s.deferred(bgp.RF_IPv4_UC), "a peer shut down is still waited for")
 }
 
+// A peer that is added to the restart again while it is waited for keeps
+// LocalRestarting: PeerAdded starts no timer for it, but it still waits.
+func TestHandleFSMMessage_LocalRestartAddedTwice(t *testing.T) {
+	s := localRestartServer(t)
+	a := localRestartPeer(t, s, "10.0.0.1", 360)
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.restartPeerAdded(a, a.fsm.pConf.ReadOnly())
+		return nil
+	}, true))
+	assert.True(t, localRestarting(a))
+	assert.True(t, s.deferred(bgp.RF_IPv4_UC))
+}
+
+// A dynamic neighbor that took part in the restart is not waited for again
+// when it connects again: a neighbor that connects again and again would
+// hold the families back each time. It keeps LocalRestarting while the
+// restart goes on.
+func TestHandleFSMMessage_LocalRestartDynamicAgain(t *testing.T) {
+	s := localRestartServer(t)
+	localRestartPeer(t, s, "10.0.0.2", 360)
+	d := localRestartPeerWith(t, s, "10.0.0.1", func(c *oc.Neighbor) {
+		c.GracefulRestart.State.LocalRestarting = false
+	})
+	conf := d.fsm.pConf.ReadCopy()
+	conf.GracefulRestart.State.LocalRestarting = true
+	waits := func() bool {
+		s.restartMu.Lock()
+		defer s.restartMu.Unlock()
+		return s.restart.Waits(d.ID())
+	}
+	addr := netip.MustParseAddr("10.0.0.1")
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.restartDynamicPeerAdded(d, addr, &conf)
+		return nil
+	}, true))
+	require.True(t, waits())
+
+	// The session ends: the neighbor is deleted, and connects again.
+	s.restartEvent(func(r *gr.Restart) gr.RestartActions { return r.PeerRemoved(d.ID()) })
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.restartDynamicPeerAdded(d, addr, &conf)
+		return nil
+	}, true))
+	assert.False(t, waits(), "a dynamic neighbor is waited for again")
+	assert.True(t, localRestarting(d))
+	assert.True(t, s.deferred(bgp.RF_IPv4_UC))
+}
+
 // A peer whose session ends is not waited for any more.
 func TestHandleFSMMessage_LocalRestartPeerDown(t *testing.T) {
 	s := localRestartServer(t)

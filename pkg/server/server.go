@@ -207,6 +207,12 @@ type BgpServer struct {
 	restartMu     sync.Mutex
 	restart       gr.Restart
 	restartTimers map[gr.DeferralTimer]*time.Timer
+	// restartDynamic is the dynamic neighbors that took part in our own
+	// graceful restart, by address. A neighbor that connects again during
+	// the restart is not waited for again, like a static peer whose
+	// session ends (gr.Restart.PeerDown). It only grows within the restart
+	// windows, and it is dropped when the restart is over.
+	restartDynamic map[netip.Addr]struct{}
 	// startedAt is when StartBgp configured the server. A peer takes part
 	// in our own graceful restart only within its restart window after it
 	// (restartWindow). Only the server goroutine reads and writes it.
@@ -512,7 +518,7 @@ func (s *BgpServer) passConnToPeer(conn net.Conn) {
 		// the Restart State and Forwarding State bits while the restart
 		// goes on.
 		if conf.GracefulRestart.State.LocalRestarting && !conf.Config.AdminDown {
-			s.restartPeerAdded(peer, conf)
+			s.restartDynamicPeerAdded(peer, addr, conf)
 		}
 		// As with static peers, an unspecified source waits for Established.
 		if s.bfdServer != nil && conf.Bfd.Config.Enabled {
@@ -2018,6 +2024,9 @@ func (s *BgpServer) restartEvent(event func(*gr.Restart) gr.RestartActions) {
 	was := s.restart.Restarting()
 	a := event(&s.restart)
 	ended := was && !s.restart.Restarting()
+	if ended {
+		s.restartDynamic = nil
+	}
 	s.restartMu.Unlock()
 	s.runRestartActions(a, 0)
 	if ended {
@@ -2056,8 +2065,9 @@ func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
 	deferral := time.Duration(c.GracefulRestart.Config.DeferralTime) * time.Second
 	s.restartMu.Lock()
 	a := s.restart.PeerAdded(peer.ID(), families)
+	waits := s.restart.Waits(peer.ID())
 	s.restartMu.Unlock()
-	if len(a.StartTimers) == 0 {
+	if !waits {
 		// Nothing is awaited: the restart is over, or every family of
 		// the peer was released already.
 		s.setLocalRestarting(peer, false)
@@ -2065,14 +2075,34 @@ func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
 	s.runRestartActions(a, deferral)
 }
 
-// restartPeerEnabled adds a peer that is enabled to our own graceful restart
-// when it has LocalRestarting and was shut down: a peer shut down is not
-// waited for (addNeighbor, setAdminState). A peer that is up already is
-// left alone, so that a marker it sent is not awaited again.
-func (s *BgpServer) restartPeerEnabled(peer *peer) {
-	if peer.AdminState() == adminStateUp {
+// restartDynamicPeerAdded is restartPeerAdded for a dynamic neighbor at
+// addr that connects. One that took part already is not waited for again:
+// a neighbor that connects again and again would hold the families back
+// each time. It keeps LocalRestarting while the restart goes on, like a
+// static peer whose session came back.
+func (s *BgpServer) restartDynamicPeerAdded(peer *peer, addr netip.Addr, c *oc.Neighbor) {
+	s.restartMu.Lock()
+	_, again := s.restartDynamic[addr]
+	restarting := s.restart.Restarting()
+	if !again {
+		if s.restartDynamic == nil {
+			s.restartDynamic = make(map[netip.Addr]struct{})
+		}
+		s.restartDynamic[addr] = struct{}{}
+	}
+	s.restartMu.Unlock()
+	if again {
+		s.setLocalRestarting(peer, restarting)
 		return
 	}
+	s.restartPeerAdded(peer, c)
+}
+
+// restartPeerEnabled adds a peer that was shut down and is enabled to our
+// own graceful restart when it has LocalRestarting: a peer shut down is not
+// waited for (addNeighbor, setAdminState). A peer that was up is left
+// alone, so that a marker it sent is not awaited again.
+func (s *BgpServer) restartPeerEnabled(peer *peer) {
 	c := peer.fsm.pConf.ReadOnly()
 	if c.GracefulRestart.State.LocalRestarting {
 		s.restartPeerAdded(peer, c)
@@ -4855,19 +4885,25 @@ func (s *BgpServer) setAdminState(addr, communication string, state adminState) 
 		return err
 	}
 	for _, peer := range peers {
-		f := func(stateOp *adminStateOperation, message string) {
+		f := func(stateOp *adminStateOperation, message string) bool {
 			select {
 			case peer.fsm.adminStateCh <- *stateOp:
 				peer.fsm.logger.Debug("set admin state", slog.String("Message", message))
+				return true
 			default:
 				peer.fsm.logger.Warn("too many admin state requests are queued")
 				err = fmt.Errorf("too many admin state requests are queued for peer %s", peer.ID())
+				return false
 			}
 		}
 		switch state {
 		case adminStateUp:
-			s.restartPeerEnabled(peer)
-			f(&adminStateOperation{adminStateUp, nil}, "adminStateUp requested")
+			// Before the FSM takes the request, so that the OPEN it
+			// sends next has the state.
+			wasDown := peer.AdminState() != adminStateUp
+			if f(&adminStateOperation{adminStateUp, nil}, "adminStateUp requested") && wasDown {
+				s.restartPeerEnabled(peer)
+			}
 		case adminStateDown:
 			f(&adminStateOperation{adminStateDown, newAdministrativeCommunication(communication)}, "adminStateDown requested")
 			s.grAbort(peer)
