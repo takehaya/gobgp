@@ -511,7 +511,7 @@ func (s *BgpServer) passConnToPeer(conn net.Conn) {
 		// neighbor. It is added before its FSM starts, so the OPEN carries
 		// the Restart State and Forwarding State bits while the restart
 		// goes on.
-		if conf.GracefulRestart.State.LocalRestarting {
+		if conf.GracefulRestart.State.LocalRestarting && !conf.Config.AdminDown {
 			s.restartPeerAdded(peer, conf)
 		}
 		// As with static peers, an unspecified source waits for Established.
@@ -2063,6 +2063,20 @@ func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
 		s.setLocalRestarting(peer, false)
 	}
 	s.runRestartActions(a, deferral)
+}
+
+// restartPeerEnabled adds a peer that is enabled to our own graceful restart
+// when it has LocalRestarting and was shut down: a peer shut down is not
+// waited for (addNeighbor, setAdminState). A peer that is up already is
+// left alone, so that a marker it sent is not awaited again.
+func (s *BgpServer) restartPeerEnabled(peer *peer) {
+	if peer.AdminState() == adminStateUp {
+		return
+	}
+	c := peer.fsm.pConf.ReadOnly()
+	if c.GracefulRestart.State.LocalRestarting {
+		s.restartPeerAdded(peer, c)
+	}
 }
 
 // restartWindow is how long after the start of the server a peer may take
@@ -4096,7 +4110,10 @@ func (s *BgpServer) addNeighbor(c *oc.Neighbor) error {
 		slog.String("Key", addr))
 	s.neighborMap[ipAddr] = peer
 	s.rebuildLocalClusterIDs()
-	if c.GracefulRestart.State.LocalRestarting {
+	// A peer added shut down opens no session and sends no End-of-RIB
+	// marker, so it is not waited for. It keeps LocalRestarting and is
+	// added to the restart when it is enabled (setAdminState).
+	if c.GracefulRestart.State.LocalRestarting && !c.Config.AdminDown {
 		s.restartPeerAdded(peer, c)
 	}
 	if s.bfdServer != nil {
@@ -4847,10 +4864,16 @@ func (s *BgpServer) setAdminState(addr, communication string, state adminState) 
 		}
 		switch state {
 		case adminStateUp:
+			s.restartPeerEnabled(peer)
 			f(&adminStateOperation{adminStateUp, nil}, "adminStateUp requested")
 		case adminStateDown:
 			f(&adminStateOperation{adminStateDown, newAdministrativeCommunication(communication)}, "adminStateDown requested")
 			s.grAbort(peer)
+			// A peer shut down sends no End-of-RIB marker: our own
+			// restart does not wait for it any more.
+			s.restartEvent(func(r *gr.Restart) gr.RestartActions {
+				return r.PeerDown(peer.ID())
+			})
 		case adminStatePfxCt:
 			f(&adminStateOperation{adminStatePfxCt, nil}, "adminStatePfxCt requested")
 		}

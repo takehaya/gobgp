@@ -3224,6 +3224,42 @@ func TestHandleFSMMessage_LocalRestartAfterAdvertised(t *testing.T) {
 	assert.False(t, localRestarting(b))
 }
 
+// A peer added shut down is not waited for: it opens no session and sends
+// no End-of-RIB marker. It keeps LocalRestarting, takes part when it is
+// enabled while the restart goes on, and is not waited for again when it is
+// shut down.
+func TestLocalRestartAdminDown(t *testing.T) {
+	ctx := context.Background()
+	s := localRestartServer(t)
+	family := func(f api.Family_Safi) *api.AfiSafi {
+		return &api.AfiSafi{
+			Config:            &api.AfiSafiConfig{Family: &api.Family{Afi: api.Family_AFI_IP, Safi: f}, Enabled: true},
+			MpGracefulRestart: &api.MpGracefulRestart{Config: &api.MpGracefulRestartConfig{Enabled: true}},
+		}
+	}
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:            &api.PeerConf{NeighborAddress: "10.0.0.1", PeerAsn: 65001, AdminDown: true},
+		Transport:       &api.Transport{PassiveMode: true},
+		AfiSafis:        []*api.AfiSafi{family(api.Family_SAFI_UNICAST)},
+		GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: 120, DeferralTime: 360, LocalRestarting: true},
+	}}))
+	var p *peer
+	require.NoError(t, s.mgmtOperation(func() error {
+		p = s.neighborMap[netip.MustParseAddr("10.0.0.1")]
+		return nil
+	}, true))
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC), "a peer added shut down is waited for")
+	assert.True(t, localRestarting(p))
+
+	require.NoError(t, s.EnablePeer(ctx, &api.EnablePeerRequest{Address: "10.0.0.1"}))
+	assert.True(t, s.deferred(bgp.RF_IPv4_UC), "the enabled peer is not waited for")
+	assert.True(t, localRestarting(p))
+
+	require.Eventually(t, func() bool { return p.AdminState() == adminStateUp }, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, s.DisablePeer(ctx, &api.DisablePeerRequest{Address: "10.0.0.1"}))
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC), "a peer shut down is still waited for")
+}
+
 // A peer whose session ends is not waited for any more.
 func TestHandleFSMMessage_LocalRestartPeerDown(t *testing.T) {
 	s := localRestartServer(t)
