@@ -207,6 +207,10 @@ type BgpServer struct {
 	restartMu     sync.Mutex
 	restart       gr.Restart
 	restartTimers map[gr.DeferralTimer]*time.Timer
+	// startedAt is when StartBgp configured the server. A peer takes part
+	// in our own graceful restart only within its restart window after it
+	// (restartWindow). Only the server goroutine reads and writes it.
+	startedAt time.Time
 	// manage lifecycle of the server
 	// isServing is set by Serve and is never cleared. It says that Serve was
 	// entered, not that it is still running. A server cannot be served twice:
@@ -2028,7 +2032,18 @@ func (s *BgpServer) deferred(f bgp.Family) bool {
 // own graceful restart, in the families it is configured with. It is called
 // when the peer is added with LocalRestarting set: by the configuration
 // file when gobgpd is started with -r, or through the API.
+//
+// A peer added after its restart window takes no part in the restart, and
+// its LocalRestarting state is cleared.
 func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
+	if window := restartWindow(c); time.Since(s.startedAt) > window {
+		s.logger.Info("peer added after its restart window, not part of the restart",
+			slog.String("Topic", "Peer"),
+			slog.String("Key", peer.ID()),
+			slog.Duration("Window", window))
+		s.setLocalRestarting(peer, false)
+		return
+	}
 	families, _ := oc.AfiSafis(c.AfiSafis).ToRfList()
 	deferral := time.Duration(c.GracefulRestart.Config.DeferralTime) * time.Second
 	s.restartMu.Lock()
@@ -2040,6 +2055,28 @@ func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
 		s.setLocalRestarting(peer, false)
 	}
 	s.runRestartActions(a, deferral)
+}
+
+// restartWindow is how long after the start of the server a peer may take
+// part in our own graceful restart: the Restart Time of the peer, plus the
+// longest Long-Lived Stale Time of its families when long-lived graceful
+// restart is enabled. The sessions of the previous run ended before the
+// start, and a helper keeps our routes stale for that long at most
+// (RFC 4724 Section 4.2, RFC 9494 Section 4.2). After the window no helper
+// has routes left to keep, and a deferral that began then would only hold
+// back the routes of every established session.
+func restartWindow(c *oc.Neighbor) time.Duration {
+	window := time.Duration(c.GracefulRestart.Config.RestartTime) * time.Second
+	if !c.GracefulRestart.Config.LongLivedEnabled {
+		return window
+	}
+	var longest uint32
+	for _, a := range c.AfiSafis {
+		if l := a.LongLivedGracefulRestart.Config; l.Enabled && l.RestartTime > longest {
+			longest = l.RestartTime
+		}
+	}
+	return window + time.Duration(longest)*time.Second
 }
 
 // setLocalRestarting sets the LocalRestarting state of the peer. The state
@@ -3128,6 +3165,7 @@ func (s *BgpServer) StartBgp(ctx context.Context, r *api.StartBgpRequest) error 
 			return err
 		}
 		s.bgpConfig.Global = *c
+		s.startedAt = time.Now()
 		if s.bfdServer != nil {
 			s.bfdServer.listenInterface = g.BindToDevice
 			if err := s.bfdServer.Start(ctx, oc.BfdConfig{Port: BfdServerPort}); err != nil {

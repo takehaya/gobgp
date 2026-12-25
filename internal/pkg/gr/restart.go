@@ -36,6 +36,9 @@ import "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 //	+-------------+ -------> +-----------+ -------------------> +----------+
 //	| not started |          |  Waiting  |                      | Released |
 //	+-------------+          +-----------+                      +----------+
+//	       |                                                         ^
+//	       +---------------------------------------------------------+
+//	                       PeerEstablished with the family
 //
 // A family that was never waited for is not kept. Waiting keeps the peers
 // whose End-of-RIB marker is awaited. A peer leaves the set when its marker
@@ -49,6 +52,13 @@ import "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 // never waited for: otherwise a peer added long after the restart, with a
 // family the others do not have, would hold that family back.
 //
+// A family that is not started when a session is established with it is
+// released at once: the session gets the routes of the family without delay,
+// so the family must not be deferred later. A deferral that begins after
+// the routes went out would hold back the withdrawals of the family from
+// that session, and the advertisement at the release carries only the best
+// paths, so those withdrawals would never be sent.
+//
 // The caller passes PeerAdded for each peer that takes part, before the
 // other events of the peer. Events of a peer that is not waited for do
 // nothing. The timers need no ID, unlike the ones of Helper: an expiry that
@@ -57,6 +67,8 @@ import "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 // expiry ends the new wait for the peer early. That is harmless.
 type Restart struct {
 	families map[bgp.Family]*deferredFamily
+	// begun is set when a family starts waiting.
+	begun bool
 	// over is set when the last waiting family is released. The restart
 	// does not start again.
 	over bool
@@ -94,11 +106,11 @@ type RestartActions struct {
 	Released []bgp.Family
 }
 
-// Restarting reports whether some family is waiting. A family is added
-// only with a peer that is waited for, and over is set when the last
-// family is released, so no loop is needed.
+// Restarting reports whether some family is waiting. begun is set when the
+// first family starts waiting, and over when the last waiting family is
+// released, so no loop is needed.
 func (r *Restart) Restarting() bool {
-	return len(r.families) > 0 && !r.over
+	return r.begun && !r.over
 }
 
 // waiting reports whether some family is waiting, by looking.
@@ -165,6 +177,7 @@ func (r *Restart) PeerAdded(p string, families []bgp.Family) RestartActions {
 			continue
 		}
 		d.waiting[p] = struct{}{}
+		r.begun = true
 		a.StartTimers = append(a.StartTimers, DeferralTimer{Peer: p, Family: f})
 	}
 	return a
@@ -188,18 +201,39 @@ func (r *Restart) PeerRemoved(p string) RestartActions {
 // sent by a BGP speaker to its peer once it completes the initial routing
 // update (including the case when there is no update to send) for an
 // address family after the BGP session is established."
+//
+// The families of the session that are not started are released: the
+// session gets their routes now.
 func (r *Restart) PeerEstablished(p string, n Negotiated) RestartActions {
 	var a RestartActions
 	if n.GR == nil || n.GR.Flags&restartStateBit != 0 {
 		r.removeAll(p, &a)
-		return a
-	}
-	for f, d := range r.families {
-		if !n.Families[f] {
-			r.remove(p, f, d, true, &a)
+	} else {
+		for f, d := range r.families {
+			if !n.Families[f] {
+				r.remove(p, f, d, true, &a)
+			}
 		}
 	}
+	r.advertised(n.Families)
 	return a
+}
+
+// advertised releases the families that are not started: their routes are
+// sent to a session. A released family is not waited for again.
+func (r *Restart) advertised(families map[bgp.Family]bool) {
+	for f, ok := range families {
+		if !ok {
+			continue
+		}
+		if _, started := r.families[f]; started {
+			continue
+		}
+		if r.families == nil {
+			r.families = make(map[bgp.Family]*deferredFamily)
+		}
+		r.families[f] = &deferredFamily{}
+	}
 }
 
 // EORReceived is called when the End-of-RIB marker of family f is received

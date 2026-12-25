@@ -2965,8 +2965,19 @@ func TestGetBestFromLocalSecondaryRouteBeforeEstablished(t *testing.T) {
 // localRestartPeer adds a peer that takes part in our own graceful restart,
 // like a peer of the configuration file when gobgpd is started with -r. The
 // peer has no FSM goroutine. It is configured for ipv4-unicast and
-// ipv6-unicast with graceful restart, and a deferral time of deferral.
+// ipv6-unicast with graceful restart, a restart time of 120 seconds and a
+// deferral time of deferral.
 func localRestartPeer(t *testing.T, s *BgpServer, address string, deferral uint16) *peer {
+	t.Helper()
+	return localRestartPeerWith(t, s, address, func(c *oc.Neighbor) {
+		c.GracefulRestart.Config.DeferralTime = deferral
+	})
+}
+
+// localRestartPeerWith is localRestartPeer with the configuration changed by
+// edit. The peer is added to the restart only when edit leaves
+// LocalRestarting set.
+func localRestartPeerWith(t *testing.T, s *BgpServer, address string, edit func(*oc.Neighbor)) *peer {
 	t.Helper()
 	addr := netip.MustParseAddr(address)
 	p := newPeerandInfo(t, 65000, 65001, address, s.globalRib)
@@ -2979,19 +2990,22 @@ func localRestartPeer(t *testing.T, s *BgpServer, address string, deferral uint1
 	conf := p.fsm.pConf.ReadCopy()
 	conf.Config.LocalAs = 65000
 	conf.GracefulRestart.Config.Enabled = true
-	conf.GracefulRestart.Config.DeferralTime = deferral
+	conf.GracefulRestart.Config.RestartTime = 120
 	conf.GracefulRestart.State.LocalRestarting = true
 	conf.AfiSafis = []oc.AfiSafi{
 		grAfiSafi(oc.AFI_SAFI_TYPE_IPV4_UNICAST, bgp.RF_IPv4_UC),
 		grAfiSafi(oc.AFI_SAFI_TYPE_IPV6_UNICAST, bgp.RF_IPv6_UC),
 	}
+	edit(&conf)
 	p.fsm.pConf.Update(&conf)
 	p.fsm.lock.Unlock()
 	p.adjRibIn = table.NewAdjRib(s.logger, []bgp.Family{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC})
 
 	require.NoError(t, s.mgmtOperation(func() error {
 		s.neighborMap[addr] = p
-		s.restartPeerAdded(p, &conf)
+		if conf.GracefulRestart.State.LocalRestarting {
+			s.restartPeerAdded(p, &conf)
+		}
 		return nil
 	}, true))
 	t.Cleanup(func() {
@@ -3133,6 +3147,81 @@ func TestHandleFSMMessage_LocalRestartDeferralTimer(t *testing.T) {
 	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
 	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(a))
 	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(b))
+}
+
+// startedBefore makes the server look started d ago.
+func startedBefore(t *testing.T, s *BgpServer, d time.Duration) {
+	t.Helper()
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.startedAt = time.Now().Add(-d)
+		return nil
+	}, true))
+}
+
+// A peer takes part in our own graceful restart only within its restart
+// window after the start: its Restart Time, plus its longest Long-Lived
+// Stale Time with long-lived graceful restart. After it, no helper keeps
+// our routes, and the peer neither begins nor joins the restart.
+func TestHandleFSMMessage_LocalRestartWindow(t *testing.T) {
+	llgr := func(llst uint32) func(*oc.Neighbor) {
+		return func(c *oc.Neighbor) {
+			c.GracefulRestart.Config.DeferralTime = 360
+			c.GracefulRestart.Config.LongLivedEnabled = true
+			c.AfiSafis[0].LongLivedGracefulRestart.Config.Enabled = true
+			c.AfiSafis[0].LongLivedGracefulRestart.Config.RestartTime = llst
+		}
+	}
+	tests := []struct {
+		name    string
+		started time.Duration
+		edit    func(*oc.Neighbor)
+		want    bool
+	}{
+		{"within the restart time", 100 * time.Second, func(c *oc.Neighbor) { c.GracefulRestart.Config.DeferralTime = 360 }, true},
+		{"after the restart time", 200 * time.Second, func(c *oc.Neighbor) { c.GracefulRestart.Config.DeferralTime = 360 }, false},
+		{"within the long-lived stale time", 200 * time.Second, llgr(3600), true},
+		{"after the long-lived stale time", 4000 * time.Second, llgr(3600), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := localRestartServer(t)
+			startedBefore(t, s, tt.started)
+			a := localRestartPeerWith(t, s, "10.0.0.1", tt.edit)
+			assert.Equal(t, tt.want, s.deferred(bgp.RF_IPv4_UC))
+			assert.Equal(t, tt.want, localRestarting(a))
+			s.restartMu.Lock()
+			assert.Equal(t, tt.want, s.restart.Restarting())
+			s.restartMu.Unlock()
+		})
+	}
+
+	// A restart that began in the window is not joined after it.
+	s := localRestartServer(t)
+	a := localRestartPeer(t, s, "10.0.0.1", 360)
+	require.True(t, s.deferred(bgp.RF_IPv4_UC))
+	startedBefore(t, s, 200*time.Second)
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	assert.False(t, localRestarting(b))
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	grEOR(s, a, bgp.RF_IPv4_UC)
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC), "b is not waited for")
+}
+
+// A family whose routes went to an established session before the restart
+// waited for it is not deferred later: the deferral would hold back its
+// withdrawals from that session, and the release sends only the best paths.
+func TestHandleFSMMessage_LocalRestartAfterAdvertised(t *testing.T) {
+	s := localRestartServer(t)
+	a := localRestartPeerWith(t, s, "10.0.0.1", func(c *oc.Neighbor) {
+		c.GracefulRestart.State.LocalRestarting = false
+	})
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	require.False(t, s.deferred(bgp.RF_IPv4_UC))
+
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
+	assert.False(t, s.deferred(bgp.RF_IPv6_UC))
+	assert.False(t, localRestarting(b))
 }
 
 // A peer whose session ends is not waited for any more.
