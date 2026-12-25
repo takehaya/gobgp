@@ -463,10 +463,13 @@ func InitialConfig(ctx context.Context, bgpServer *server.BgpServer, newConfig *
 	if err := addPeerGroups(ctx, bgpServer, addedPg, stopOnConfigError); err != nil {
 		return nil, err
 	}
-	if err := addDynamicNeighbors(ctx, bgpServer, newConfig.DynamicNeighbors, stopOnConfigError); err != nil {
+	// The neighbors come before the dynamic ranges: with -r, a range
+	// neighbor that connected first could end our own graceful restart
+	// with its End-of-RIB marker before the neighbors were waited for.
+	if err := addNeighbors(ctx, bgpServer, added, stopOnConfigError); err != nil {
 		return nil, err
 	}
-	if err := addNeighbors(ctx, bgpServer, added, stopOnConfigError); err != nil {
+	if err := addDynamicNeighbors(ctx, bgpServer, newConfig.DynamicNeighbors, stopOnConfigError); err != nil {
 		return nil, err
 	}
 	return newConfig, nil
