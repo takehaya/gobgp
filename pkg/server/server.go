@@ -211,8 +211,9 @@ type BgpServer struct {
 	// graceful restart, by address. A neighbor that connects again during
 	// the restart is not waited for again, like a static peer whose
 	// session ends (gr.Restart.PeerDown). It only grows within the restart
-	// windows and before the restart is over, and it is dropped when the
-	// restart is over.
+	// windows and before the restart is over, so by the addresses that
+	// connect in that time, and it is dropped when a restart that began
+	// is over.
 	restartDynamic map[netip.Addr]struct{}
 	// startedAt is when StartBgp configured the server, with its monotonic
 	// clock reading. A peer takes part in our own graceful restart only
