@@ -2480,6 +2480,85 @@ func TestDynamicNeighbor(t *testing.T) {
 	establisedWaiter.Wait(t, 10*time.Second)
 }
 
+// A neighbor of a dynamic range takes part in our own graceful restart when
+// its peer group does: its OPEN carries the Restart State bit and the
+// Forwarding State bit, so the helper keeps our routes until the restart is
+// over (RFC 4724 Sections 4.1 and 4.2). After the restart window it does
+// not take part.
+func TestDynamicNeighborLocalRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		started time.Duration
+		want    bool
+	}{
+		{"within the restart window", 0, true},
+		{"after the restart window", 200 * time.Second, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			port := ln.Addr().(*net.TCPAddr).Port
+			require.NoError(t, ln.Close())
+
+			s1 := NewBgpServer()
+			go s1.Serve()
+			require.NoError(t, s1.StartBgp(ctx, &api.StartBgpRequest{
+				Global: &api.Global{Asn: 1, RouterId: "1.1.1.1", ListenPort: int32(port)},
+			}))
+			defer s1.StopBgp(ctx, &api.StopBgpRequest{})
+			startedBefore(t, s1, tt.started)
+			grFamily := func() []*api.AfiSafi {
+				return []*api.AfiSafi{{
+					Config:            &api.AfiSafiConfig{Family: &api.Family{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST}, Enabled: true},
+					MpGracefulRestart: &api.MpGracefulRestart{Config: &api.MpGracefulRestartConfig{Enabled: true}},
+				}}
+			}
+			require.NoError(t, s1.AddPeerGroup(ctx, &api.AddPeerGroupRequest{PeerGroup: &api.PeerGroup{
+				Conf:     &api.PeerGroupConf{PeerGroupName: "g", PeerAsn: 2},
+				AfiSafis: grFamily(),
+				GracefulRestart: &api.GracefulRestart{
+					Enabled: true, RestartTime: 120, DeferralTime: 120, LocalRestarting: true,
+				},
+			}}))
+			require.NoError(t, s1.AddDynamicNeighbor(ctx, &api.AddDynamicNeighborRequest{
+				DynamicNeighbor: &api.DynamicNeighbor{Prefix: "127.0.0.0/24", PeerGroup: "g"},
+			}))
+
+			s2 := NewBgpServer()
+			go s2.Serve()
+			require.NoError(t, s2.StartBgp(ctx, &api.StartBgpRequest{
+				Global: &api.Global{Asn: 2, RouterId: "2.2.2.2", ListenPort: -1},
+			}))
+			defer s2.StopBgp(ctx, &api.StopBgpRequest{})
+			established := newPeerStateWaiter(s2, api.PeerState_SESSION_STATE_ESTABLISHED)
+			require.NoError(t, s2.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
+				Conf:            &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 1},
+				Transport:       &api.Transport{RemotePort: uint32(port)},
+				Timers:          &api.Timers{Config: &api.TimersConfig{ConnectRetry: 1, IdleHoldTimeAfterReset: 1}},
+				AfiSafis:        grFamily(),
+				GracefulRestart: &api.GracefulRestart{Enabled: true, RestartTime: 120},
+			}}))
+			established.Wait(t, 10*time.Second)
+
+			var gr *bgp.CapGracefulRestart
+			require.NoError(t, s2.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+				caps, err := apiutil.UnmarshalCapabilities(p.GetState().GetRemoteCap())
+				require.NoError(t, err)
+				for _, c := range caps {
+					if g, ok := c.(*bgp.CapGracefulRestart); ok {
+						gr = g
+					}
+				}
+			}))
+			require.NotNil(t, gr, "no Graceful Restart Capability in the OPEN of the dynamic neighbor")
+			assert.Equal(t, tt.want, gr.Flags&0x08 != 0, "Restart State bit")
+			require.Len(t, gr.Tuples, 1)
+			assert.Equal(t, tt.want, gr.Tuples[0].Flags&0x80 != 0, "Forwarding State bit")
+		})
+	}
+}
+
 // TestDynamicNeighborUnknownPeerGroup verifies that the dynamic neighbor API rejects a peer group
 // that does not exist instead of dereferencing a nil peerGroup and killing the daemon. The config
 // file path validates this in oc.DynamicNeighbor.validate; the API path must do the same.

@@ -90,6 +90,11 @@ func newDynamicPeer(g *oc.Global, neighborAddress string, pg *oc.PeerGroup, loc 
 	// deleted when that session goes down. It must never dial out, so set this
 	// after the peer group is applied. The peer group does not get a say.
 	conf.Transport.Config.PassiveMode = true
+	// The peer group copies only the configuration. A neighbor of a group
+	// that takes part in our own graceful restart takes part too: the
+	// server adds it to the restart, or clears the state when the restart
+	// is over (restartPeerAdded).
+	conf.GracefulRestart.State.LocalRestarting = pg.GracefulRestart.State.LocalRestarting
 
 	return newPeer(g, &conf, bgp.BGP_FSM_ACTIVE, loc, policy, nil, logger)
 }

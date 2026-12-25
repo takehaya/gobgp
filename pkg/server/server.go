@@ -507,6 +507,13 @@ func (s *BgpServer) passConnToPeer(conn net.Conn) {
 
 		s.neighborMap[addr] = peer
 		s.rebuildLocalClusterIDs()
+		// The peer group is part of our own graceful restart: so is the
+		// neighbor. It is added before its FSM starts, so the OPEN carries
+		// the Restart State and Forwarding State bits while the restart
+		// goes on.
+		if conf.GracefulRestart.State.LocalRestarting {
+			s.restartPeerAdded(peer, conf)
+		}
 		// As with static peers, an unspecified source waits for Established.
 		if s.bfdServer != nil && conf.Bfd.Config.Enabled {
 			if err := s.addBFDPeer(conf); err != nil {
@@ -2031,7 +2038,8 @@ func (s *BgpServer) deferred(f bgp.Family) bool {
 // restartPeerAdded makes the End-of-RIB marker of a new peer awaited by our
 // own graceful restart, in the families it is configured with. It is called
 // when the peer is added with LocalRestarting set: by the configuration
-// file when gobgpd is started with -r, or through the API.
+// file when gobgpd is started with -r, through the API, or when a dynamic
+// neighbor of a peer group with LocalRestarting set connects.
 //
 // A peer added after its restart window takes no part in the restart, and
 // its LocalRestarting state is cleared.
