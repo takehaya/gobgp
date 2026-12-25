@@ -451,6 +451,13 @@ func InitialConfig(ctx context.Context, bgpServer *server.BgpServer, newConfig *
 				added[i].GracefulRestart.State.LocalRestarting = true
 			}
 		}
+		// The neighbors of a dynamic range take the state from their
+		// peer group when they connect.
+		for i, pg := range addedPg {
+			if pg.GracefulRestart.Config.Enabled {
+				addedPg[i].GracefulRestart.State.LocalRestarting = true
+			}
+		}
 	}
 
 	if err := addPeerGroups(ctx, bgpServer, addedPg, stopOnConfigError); err != nil {

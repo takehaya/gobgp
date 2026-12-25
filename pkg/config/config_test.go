@@ -269,3 +269,43 @@ func listPeerGroupMembers(t *testing.T, bgpServer *server.BgpServer) map[string]
 	require.NoError(t, err)
 	return members
 }
+
+// gobgpd -r marks the peer groups with graceful restart as restarting too:
+// the neighbors of a dynamic range take the state from their group when
+// they connect.
+func TestInitialConfigGracefulRestartPeerGroups(t *testing.T) {
+	configFile := filepath.Join(t.TempDir(), "gobgpd.toml")
+	require.NoError(t, os.WriteFile(configFile, []byte(`
+[global.config]
+  as = 65000
+  router-id = "192.0.2.1"
+  port = -1
+
+[[peer-groups]]
+  [peer-groups.config]
+    peer-group-name = "gr"
+    peer-as = 65001
+  [peer-groups.graceful-restart.config]
+    enabled = true
+
+[[peer-groups]]
+  [peer-groups.config]
+    peer-group-name = "plain"
+    peer-as = 65002
+`), 0o600))
+	config, err := ReadConfigFile(configFile, "toml")
+	require.NoError(t, err)
+	bgpServer := server.NewBgpServer()
+	go bgpServer.Serve()
+	t.Cleanup(func() {
+		require.NoError(t, bgpServer.StopBgp(context.Background(), &api.StopBgpRequest{}))
+	})
+	_, err = InitialConfig(context.Background(), bgpServer, config, true)
+	require.NoError(t, err)
+
+	restarting := map[string]bool{}
+	require.NoError(t, bgpServer.ListPeerGroup(context.Background(), &api.ListPeerGroupRequest{}, func(pg *api.PeerGroup) {
+		restarting[pg.GetConf().GetPeerGroupName()] = pg.GetGracefulRestart().GetLocalRestarting()
+	}))
+	assert.Equal(t, map[string]bool{"gr": true, "plain": false}, restarting)
+}
