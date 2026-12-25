@@ -2492,7 +2492,7 @@ func TestDynamicNeighborLocalRestart(t *testing.T) {
 		want    bool
 	}{
 		{"within the restart window", 0, true},
-		{"after the restart window", 200 * time.Second, false},
+		{"after the restart window", 400 * time.Second, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()

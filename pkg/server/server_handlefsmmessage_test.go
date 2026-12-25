@@ -2990,6 +2990,7 @@ func localRestartPeerWith(t *testing.T, s *BgpServer, address string, edit func(
 	conf := p.fsm.pConf.ReadCopy()
 	conf.Config.LocalAs = 65000
 	conf.GracefulRestart.Config.Enabled = true
+	conf.Timers.Config.HoldTime = 90
 	conf.GracefulRestart.Config.RestartTime = 120
 	conf.GracefulRestart.State.LocalRestarting = true
 	conf.AfiSafis = []oc.AfiSafi{
@@ -3159,9 +3160,10 @@ func startedBefore(t *testing.T, s *BgpServer, d time.Duration) {
 }
 
 // A peer takes part in our own graceful restart only within its restart
-// window after the start: its Restart Time, plus its longest Long-Lived
-// Stale Time with long-lived graceful restart. After it, no helper keeps
-// our routes, and the peer neither begins nor joins the restart.
+// window after the start: its Hold Time and its Restart Time, plus its
+// longest Long-Lived Stale Time with long-lived graceful restart. After it,
+// no helper keeps our routes, and the peer neither begins nor joins the
+// restart.
 func TestHandleFSMMessage_LocalRestartWindow(t *testing.T) {
 	llgr := func(llst uint32) func(*oc.Neighbor) {
 		return func(c *oc.Neighbor) {
@@ -3178,9 +3180,10 @@ func TestHandleFSMMessage_LocalRestartWindow(t *testing.T) {
 		want    bool
 	}{
 		{"within the restart time", 100 * time.Second, func(c *oc.Neighbor) { c.GracefulRestart.Config.DeferralTime = 360 }, true},
-		{"after the restart time", 200 * time.Second, func(c *oc.Neighbor) { c.GracefulRestart.Config.DeferralTime = 360 }, false},
-		{"within the long-lived stale time", 200 * time.Second, llgr(3600), true},
-		{"after the long-lived stale time", 4000 * time.Second, llgr(3600), false},
+		{"within the hold time and the restart time", 200 * time.Second, func(c *oc.Neighbor) { c.GracefulRestart.Config.DeferralTime = 360 }, true},
+		{"after the hold time and the restart time", 220 * time.Second, func(c *oc.Neighbor) { c.GracefulRestart.Config.DeferralTime = 360 }, false},
+		{"within the long-lived stale time", 300 * time.Second, llgr(3600), true},
+		{"after the long-lived stale time", 3820 * time.Second, llgr(3600), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3199,7 +3202,7 @@ func TestHandleFSMMessage_LocalRestartWindow(t *testing.T) {
 	s := localRestartServer(t)
 	a := localRestartPeer(t, s, "10.0.0.1", 360)
 	require.True(t, s.deferred(bgp.RF_IPv4_UC))
-	startedBefore(t, s, 200*time.Second)
+	startedBefore(t, s, 220*time.Second)
 	b := localRestartPeer(t, s, "10.0.0.2", 360)
 	assert.False(t, localRestarting(b))
 	grEstablish(t, s, a, grOpen(t, grBoth(120)))

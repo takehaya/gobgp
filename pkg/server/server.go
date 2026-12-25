@@ -2080,15 +2080,17 @@ func (s *BgpServer) restartPeerEnabled(peer *peer) {
 }
 
 // restartWindow is how long after the start of the server a peer may take
-// part in our own graceful restart: the Restart Time of the peer, plus the
-// longest Long-Lived Stale Time of its families when long-lived graceful
-// restart is enabled. The sessions of the previous run ended before the
-// start, and a helper keeps our routes stale for that long at most
-// (RFC 4724 Section 4.2, RFC 9494 Section 4.2). After the window no helper
-// has routes left to keep, and a deferral that began then would only hold
-// back the routes of every established session.
+// part in our own graceful restart: the Hold Time of the peer and its
+// Restart Time, plus the longest Long-Lived Stale Time of its families when
+// long-lived graceful restart is enabled. The sessions of the previous run
+// ended before the start. A helper notices that a Hold Time later at most,
+// when the connection was not closed, and keeps our routes stale for the
+// rest at most (RFC 4724 Section 4.2, RFC 9494 Section 4.2). After the
+// window no helper has routes left to keep, and a deferral that began then
+// would only hold back the routes of every established session.
 func restartWindow(c *oc.Neighbor) time.Duration {
-	window := time.Duration(c.GracefulRestart.Config.RestartTime) * time.Second
+	window := time.Duration(c.Timers.Config.HoldTime*float64(time.Second)) +
+		time.Duration(c.GracefulRestart.Config.RestartTime)*time.Second
 	if !c.GracefulRestart.Config.LongLivedEnabled {
 		return window
 	}
