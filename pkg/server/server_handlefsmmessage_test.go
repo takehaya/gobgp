@@ -3224,7 +3224,24 @@ func TestHandleFSMMessage_LocalRestartAfterAdvertised(t *testing.T) {
 	b := localRestartPeer(t, s, "10.0.0.2", 360)
 	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
 	assert.False(t, s.deferred(bgp.RF_IPv6_UC))
-	assert.False(t, localRestarting(b))
+	// b is not waited for, but it keeps the bits within its window: its
+	// helper may still keep our routes.
+	assert.True(t, localRestarting(b))
+}
+
+// A peer that is not waited for keeps LocalRestarting until its restart
+// window ends, and loses it then.
+func TestHandleFSMMessage_LocalRestartStateUntilWindowEnds(t *testing.T) {
+	s := localRestartServer(t)
+	a := localRestartPeerWith(t, s, "10.0.0.1", func(c *oc.Neighbor) {
+		c.GracefulRestart.State.LocalRestarting = false
+	})
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	// The window of b is 210 seconds: 300 ms of it are left.
+	startedBefore(t, s, 210*time.Second-300*time.Millisecond)
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	require.True(t, localRestarting(b))
+	assert.Eventually(t, func() bool { return !localRestarting(b) }, 5*time.Second, 20*time.Millisecond)
 }
 
 // A peer added shut down is not waited for: it opens no session and sends
@@ -3309,6 +3326,46 @@ func TestHandleFSMMessage_LocalRestartDynamicAgain(t *testing.T) {
 	assert.False(t, waits(), "a dynamic neighbor is waited for again")
 	assert.True(t, localRestarting(d))
 	assert.True(t, s.deferred(bgp.RF_IPv4_UC))
+}
+
+// A dynamic neighbor that connects after the restart is over, or after its
+// window, takes no part and is not recorded: the record does not grow with
+// the connections of the ranges after the restart.
+func TestHandleFSMMessage_LocalRestartDynamicAfterRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		end  func(t *testing.T, s *BgpServer, a *peer)
+	}{
+		{"restart over", func(t *testing.T, s *BgpServer, a *peer) {
+			grEstablish(t, s, a, grOpen(t, grBoth(120)))
+			grEOR(s, a, bgp.RF_IPv4_UC)
+			grEOR(s, a, bgp.RF_IPv6_UC)
+		}},
+		{"after the window", func(t *testing.T, s *BgpServer, _ *peer) {
+			startedBefore(t, s, 400*time.Second)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := localRestartServer(t)
+			a := localRestartPeer(t, s, "10.0.0.2", 360)
+			tt.end(t, s, a)
+			d := localRestartPeerWith(t, s, "10.0.0.1", func(c *oc.Neighbor) {
+				c.GracefulRestart.State.LocalRestarting = false
+			})
+			conf := d.fsm.pConf.ReadCopy()
+			conf.GracefulRestart.State.LocalRestarting = true
+			d.fsm.pConf.Update(&conf)
+			require.NoError(t, s.mgmtOperation(func() error {
+				s.restartDynamicPeerAdded(d, netip.MustParseAddr("10.0.0.1"), &conf)
+				return nil
+			}, true))
+			assert.False(t, localRestarting(d))
+			s.restartMu.Lock()
+			defer s.restartMu.Unlock()
+			assert.Empty(t, s.restartDynamic)
+			assert.False(t, s.restart.Waits(d.ID()))
+		})
+	}
 }
 
 // A peer whose session ends is not waited for any more.

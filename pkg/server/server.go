@@ -211,7 +211,8 @@ type BgpServer struct {
 	// graceful restart, by address. A neighbor that connects again during
 	// the restart is not waited for again, like a static peer whose
 	// session ends (gr.Restart.PeerDown). It only grows within the restart
-	// windows, and it is dropped when the restart is over.
+	// windows and before the restart is over, and it is dropped when the
+	// restart is over.
 	restartDynamic map[netip.Addr]struct{}
 	// startedAt is when StartBgp configured the server. A peer takes part
 	// in our own graceful restart only within its restart window after it
@@ -2050,10 +2051,16 @@ func (s *BgpServer) deferred(f bgp.Family) bool {
 // file when gobgpd is started with -r, through the API, or when a dynamic
 // neighbor of a peer group with LocalRestarting set connects.
 //
-// A peer added after its restart window takes no part in the restart, and
-// its LocalRestarting state is cleared.
+// A peer added after its restart window, or after the restart is over,
+// takes no part in the restart, and its LocalRestarting state is cleared. A
+// peer added within the window that is not waited for (its families are
+// released already) keeps the state until the window ends: its helper may
+// still keep our routes, and the Forwarding State bit keeps them until our
+// End-of-RIB marker.
 func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
-	if window := restartWindow(c); time.Since(s.startedAt) > window {
+	window := restartWindow(c)
+	left := window - time.Since(s.startedAt)
+	if left < 0 {
 		s.logger.Info("peer added after its restart window, not part of the restart",
 			slog.String("Topic", "Peer"),
 			slog.String("Key", peer.ID()),
@@ -2066,36 +2073,64 @@ func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
 	s.restartMu.Lock()
 	a := s.restart.PeerAdded(peer.ID(), families)
 	waits := s.restart.Waits(peer.ID())
+	over := s.restart.Over()
 	s.restartMu.Unlock()
-	if !waits {
-		// Nothing is awaited: the restart is over, or every family of
-		// the peer was released already.
+	switch {
+	case over:
 		s.setLocalRestarting(peer, false)
+	case !waits:
+		s.clearLocalRestartingAfter(peer, left)
 	}
 	s.runRestartActions(a, deferral)
+}
+
+// clearLocalRestartingAfter clears the LocalRestarting state of a peer that
+// is not waited for in our own graceful restart when d has passed: the end
+// of its restart window. The end of the restart clears it earlier
+// (restartEvent).
+func (s *BgpServer) clearLocalRestartingAfter(peer *peer, d time.Duration) {
+	time.AfterFunc(d, func() {
+		//nolint: errcheck // the server is stopping
+		s.mgmtOperation(func() error {
+			s.restartMu.Lock()
+			waits := s.restart.Waits(peer.ID())
+			s.restartMu.Unlock()
+			if !waits {
+				s.setLocalRestarting(peer, false)
+			}
+			return nil
+		}, false)
+	})
 }
 
 // restartDynamicPeerAdded is restartPeerAdded for a dynamic neighbor at
 // addr that connects. One that took part already is not waited for again:
 // a neighbor that connects again and again would hold the families back
 // each time. It keeps LocalRestarting while the restart goes on, like a
-// static peer whose session came back.
+// static peer whose session came back. Only neighbors that connect within
+// their restart window, before the restart is over, are recorded.
 func (s *BgpServer) restartDynamicPeerAdded(peer *peer, addr netip.Addr, c *oc.Neighbor) {
+	inWindow := time.Since(s.startedAt) <= restartWindow(c)
 	s.restartMu.Lock()
+	over := s.restart.Over()
 	_, again := s.restartDynamic[addr]
 	restarting := s.restart.Restarting()
-	if !again {
+	record := inWindow && !over && !again
+	if record {
 		if s.restartDynamic == nil {
 			s.restartDynamic = make(map[netip.Addr]struct{})
 		}
 		s.restartDynamic[addr] = struct{}{}
 	}
 	s.restartMu.Unlock()
-	if again {
+	switch {
+	case !inWindow || over:
+		s.setLocalRestarting(peer, false)
+	case again:
 		s.setLocalRestarting(peer, restarting)
-		return
+	default:
+		s.restartPeerAdded(peer, c)
 	}
-	s.restartPeerAdded(peer, c)
 }
 
 // restartPeerEnabled adds a peer that was shut down and is enabled to our
@@ -2117,7 +2152,10 @@ func (s *BgpServer) restartPeerEnabled(peer *peer) {
 // when the connection was not closed, and keeps our routes stale for the
 // rest at most (RFC 4724 Section 4.2, RFC 9494 Section 4.2). After the
 // window no helper has routes left to keep, and a deferral that began then
-// would only hold back the routes of every established session.
+// would only hold back the routes of every established session. The values
+// are the ones configured now: a previous run with longer ones is not
+// covered, nor is a helper with no Hold Time that never notices the end of
+// the previous session.
 func restartWindow(c *oc.Neighbor) time.Duration {
 	window := time.Duration(c.Timers.Config.HoldTime*float64(time.Second)) +
 		time.Duration(c.GracefulRestart.Config.RestartTime)*time.Second
@@ -4898,20 +4936,21 @@ func (s *BgpServer) setAdminState(addr, communication string, state adminState) 
 		}
 		switch state {
 		case adminStateUp:
-			// Before the FSM takes the request, so that the OPEN it
-			// sends next has the state.
+			// The admin state the FSM has before it takes the request.
 			wasDown := peer.AdminState() != adminStateUp
 			if f(&adminStateOperation{adminStateUp, nil}, "adminStateUp requested") && wasDown {
 				s.restartPeerEnabled(peer)
 			}
 		case adminStateDown:
-			f(&adminStateOperation{adminStateDown, newAdministrativeCommunication(communication)}, "adminStateDown requested")
+			queued := f(&adminStateOperation{adminStateDown, newAdministrativeCommunication(communication)}, "adminStateDown requested")
 			s.grAbort(peer)
 			// A peer shut down sends no End-of-RIB marker: our own
 			// restart does not wait for it any more.
-			s.restartEvent(func(r *gr.Restart) gr.RestartActions {
-				return r.PeerDown(peer.ID())
-			})
+			if queued {
+				s.restartEvent(func(r *gr.Restart) gr.RestartActions {
+					return r.PeerDown(peer.ID())
+				})
+			}
 		case adminStatePfxCt:
 			f(&adminStateOperation{adminStatePfxCt, nil}, "adminStatePfxCt requested")
 		}

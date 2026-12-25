@@ -124,6 +124,11 @@ func (r *Restart) waiting() bool {
 	return false
 }
 
+// Over reports whether the restart began and is over.
+func (r *Restart) Over() bool {
+	return r.over
+}
+
 // Waits reports whether peer p is waited for in some family.
 func (r *Restart) Waits(p string) bool {
 	for _, d := range r.families {
