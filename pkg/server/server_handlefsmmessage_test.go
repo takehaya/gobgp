@@ -3088,6 +3088,9 @@ func TestHandleFSMMessage_LocalRestart(t *testing.T) {
 	assert.True(t, localRestarting(a))
 	assert.True(t, localRestarting(b))
 
+	// The restart windows of a and b are over: the end of the restart
+	// clears their state.
+	startedBefore(t, s, 250*time.Second)
 	grEOR(s, a, bgp.RF_IPv6_UC)
 	grEOR(s, b, bgp.RF_IPv6_UC)
 	assert.False(t, s.deferred(bgp.RF_IPv6_UC))
@@ -3096,6 +3099,22 @@ func TestHandleFSMMessage_LocalRestart(t *testing.T) {
 	assert.False(t, localRestarting(a))
 	assert.False(t, localRestarting(b))
 	assert.False(t, s.restart.Restarting())
+}
+
+// A restart that is over within the restart window of a peer leaves the
+// peer its state until the window ends: its helper may still keep our
+// routes, and a session that comes back in that time sends both bits.
+func TestHandleFSMMessage_LocalRestartOverWithinWindow(t *testing.T) {
+	s := localRestartServer(t)
+	// 1.5 seconds of the window of a (210 seconds) are left.
+	startedBefore(t, s, 210*time.Second-1500*time.Millisecond)
+	a := localRestartPeer(t, s, "10.0.0.1", 360)
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	grEOR(s, a, bgp.RF_IPv4_UC)
+	grEOR(s, a, bgp.RF_IPv6_UC)
+	require.False(t, s.restart.Restarting())
+	assert.True(t, localRestarting(a))
+	assert.Eventually(t, func() bool { return !localRestarting(a) }, 5*time.Second, 20*time.Millisecond)
 }
 
 // A peer with the Restart State bit, and a peer without the Graceful Restart
@@ -3154,7 +3173,7 @@ func TestHandleFSMMessage_LocalRestartDeferralTimer(t *testing.T) {
 func startedBefore(t *testing.T, s *BgpServer, d time.Duration) {
 	t.Helper()
 	require.NoError(t, s.mgmtOperation(func() error {
-		s.startedAt = time.Now().Add(-d)
+		s.startedAt.Store(time.Now().Add(-d).UnixNano())
 		return nil
 	}, true))
 }
@@ -3237,8 +3256,8 @@ func TestHandleFSMMessage_LocalRestartStateUntilWindowEnds(t *testing.T) {
 		c.GracefulRestart.State.LocalRestarting = false
 	})
 	grEstablish(t, s, a, grOpen(t, grBoth(120)))
-	// The window of b is 210 seconds: 300 ms of it are left.
-	startedBefore(t, s, 210*time.Second-300*time.Millisecond)
+	// The window of b is 210 seconds: 1.5 seconds of it are left.
+	startedBefore(t, s, 210*time.Second-1500*time.Millisecond)
 	b := localRestartPeer(t, s, "10.0.0.2", 360)
 	require.True(t, localRestarting(b))
 	assert.Eventually(t, func() bool { return !localRestarting(b) }, 5*time.Second, 20*time.Millisecond)
@@ -3305,6 +3324,7 @@ func TestHandleFSMMessage_LocalRestartDynamicAgain(t *testing.T) {
 	})
 	conf := d.fsm.pConf.ReadCopy()
 	conf.GracefulRestart.State.LocalRestarting = true
+	d.fsm.pConf.Update(&conf)
 	waits := func() bool {
 		s.restartMu.Lock()
 		defer s.restartMu.Unlock()
@@ -3329,21 +3349,23 @@ func TestHandleFSMMessage_LocalRestartDynamicAgain(t *testing.T) {
 }
 
 // A dynamic neighbor that connects after the restart is over, or after its
-// window, takes no part and is not recorded: the record does not grow with
-// the connections of the ranges after the restart.
+// window, is not waited for and is not recorded: the record does not grow
+// with the connections of the ranges after the restart. Within its window
+// it keeps the state.
 func TestHandleFSMMessage_LocalRestartDynamicAfterRestart(t *testing.T) {
 	for _, tt := range []struct {
-		name string
-		end  func(t *testing.T, s *BgpServer, a *peer)
+		name     string
+		end      func(t *testing.T, s *BgpServer, a *peer)
+		wantBits bool
 	}{
 		{"restart over", func(t *testing.T, s *BgpServer, a *peer) {
 			grEstablish(t, s, a, grOpen(t, grBoth(120)))
 			grEOR(s, a, bgp.RF_IPv4_UC)
 			grEOR(s, a, bgp.RF_IPv6_UC)
-		}},
+		}, true},
 		{"after the window", func(t *testing.T, s *BgpServer, _ *peer) {
 			startedBefore(t, s, 400*time.Second)
-		}},
+		}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := localRestartServer(t)
@@ -3359,7 +3381,7 @@ func TestHandleFSMMessage_LocalRestartDynamicAfterRestart(t *testing.T) {
 				s.restartDynamicPeerAdded(d, netip.MustParseAddr("10.0.0.1"), &conf)
 				return nil
 			}, true))
-			assert.False(t, localRestarting(d))
+			assert.Equal(t, tt.wantBits, localRestarting(d))
 			s.restartMu.Lock()
 			defer s.restartMu.Unlock()
 			assert.Empty(t, s.restartDynamic)
@@ -3379,6 +3401,7 @@ func TestHandleFSMMessage_LocalRestartPeerDown(t *testing.T) {
 	grEOR(s, a, bgp.RF_IPv6_UC)
 	require.True(t, s.deferred(bgp.RF_IPv4_UC))
 
+	startedBefore(t, s, 250*time.Second)
 	grStateChange(t, s, b, bgp.BGP_FSM_IDLE, newfsmStateReason(fsmReadFailed, nil, nil))
 	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
 	assert.False(t, s.deferred(bgp.RF_IPv6_UC))
