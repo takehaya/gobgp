@@ -15918,13 +15918,13 @@ func (t *TunnelEncapSubTLV) DecodeFromBytes(data []byte) (value []byte, err erro
 }
 
 func (t *TunnelEncapSubTLV) Serialize(value []byte) (buf []byte, err error) {
-	t.Length = uint16(len(value))
+	length := uint16(len(value))
 	if t.Type >= 0x80 {
 		buf = append(make([]byte, 3), value...)
-		binary.BigEndian.PutUint16(buf[1:3], t.Length)
+		binary.BigEndian.PutUint16(buf[1:3], length)
 	} else {
 		buf = append(make([]byte, 2), value...)
-		buf[1] = uint8(t.Length)
+		buf[1] = uint8(length)
 	}
 	buf[0] = uint8(t.Type)
 	return buf, nil
@@ -15965,7 +15965,8 @@ func (t *TunnelEncapSubTLVUnknown) MarshalJSON() ([]byte, error) {
 func NewTunnelEncapSubTLVUnknown(typ EncapSubTLVType, value []byte) *TunnelEncapSubTLVUnknown {
 	return &TunnelEncapSubTLVUnknown{
 		TunnelEncapSubTLV: TunnelEncapSubTLV{
-			Type: typ,
+			Type:   typ,
+			Length: uint16(len(value)),
 		},
 		Value: value,
 	}
@@ -16016,7 +16017,8 @@ func (t *TunnelEncapSubTLVEncapsulation) MarshalJSON() ([]byte, error) {
 func NewTunnelEncapSubTLVEncapsulation(key uint32, cookie []byte) *TunnelEncapSubTLVEncapsulation {
 	return &TunnelEncapSubTLVEncapsulation{
 		TunnelEncapSubTLV: TunnelEncapSubTLV{
-			Type: ENCAP_SUBTLV_TYPE_ENCAPSULATION,
+			Type:   ENCAP_SUBTLV_TYPE_ENCAPSULATION,
+			Length: uint16(4 + len(cookie)),
 		},
 		Key:    key,
 		Cookie: cookie,
@@ -16063,7 +16065,8 @@ func (t *TunnelEncapSubTLVProtocol) MarshalJSON() ([]byte, error) {
 func NewTunnelEncapSubTLVProtocol(protocol uint16) *TunnelEncapSubTLVProtocol {
 	return &TunnelEncapSubTLVProtocol{
 		TunnelEncapSubTLV: TunnelEncapSubTLV{
-			Type: ENCAP_SUBTLV_TYPE_PROTOCOL,
+			Type:   ENCAP_SUBTLV_TYPE_PROTOCOL,
+			Length: 2,
 		},
 		Protocol: protocol,
 	}
@@ -16111,7 +16114,8 @@ func (t *TunnelEncapSubTLVColor) MarshalJSON() ([]byte, error) {
 func NewTunnelEncapSubTLVColor(color uint32) *TunnelEncapSubTLVColor {
 	return &TunnelEncapSubTLVColor{
 		TunnelEncapSubTLV: TunnelEncapSubTLV{
-			Type: ENCAP_SUBTLV_TYPE_COLOR,
+			Type:   ENCAP_SUBTLV_TYPE_COLOR,
+			Length: 8,
 		},
 		Color: color,
 	}
@@ -16214,7 +16218,8 @@ func NewTunnelEncapSubTLVEgressEndpoint(address netip.Addr) (*TunnelEncapSubTLVE
 	}
 	return &TunnelEncapSubTLVEgressEndpoint{
 		TunnelEncapSubTLV: TunnelEncapSubTLV{
-			Type: ENCAP_SUBTLV_TYPE_EGRESS_ENDPOINT,
+			Type:   ENCAP_SUBTLV_TYPE_EGRESS_ENDPOINT,
+			Length: uint16(EGRESS_ENDPOINT_ADDRESS_POS + address.BitLen()/8),
 		},
 		Address: address,
 	}, nil
@@ -16260,7 +16265,8 @@ func (t *TunnelEncapSubTLVUDPDestPort) MarshalJSON() ([]byte, error) {
 func NewTunnelEncapSubTLVUDPDestPort(port uint16) *TunnelEncapSubTLVUDPDestPort {
 	return &TunnelEncapSubTLVUDPDestPort{
 		TunnelEncapSubTLV: TunnelEncapSubTLV{
-			Type: ENCAP_SUBTLV_TYPE_UDP_DEST_PORT,
+			Type:   ENCAP_SUBTLV_TYPE_UDP_DEST_PORT,
+			Length: 2,
 		},
 		UDPDestPort: port,
 	}

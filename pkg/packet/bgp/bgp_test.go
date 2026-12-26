@@ -8108,3 +8108,34 @@ func TestESILabelSingleActiveFlag(t *testing.T) {
 		assert.Equal(t, NewESILabelExtended(0x010203, flags&1 != 0), ec, "flags %#x", flags)
 	}
 }
+
+func TestTunnelEncapSubTLVSerializeDoesNotMutateLength(t *testing.T) {
+	for _, typ := range []EncapSubTLVType{1, 128} {
+		tlv := TunnelEncapSubTLV{Type: typ, Length: 7}
+		wire, err := tlv.Serialize([]byte{1, 2})
+		require.NoError(t, err)
+		var decoded TunnelEncapSubTLV
+		value, err := decoded.DecodeFromBytes(wire)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{1, 2}, value)
+		assert.Equal(t, uint16(7), tlv.Length)
+	}
+}
+
+func TestTunnelSubTLVConstructedLength(t *testing.T) {
+	endpoint, err := NewTunnelEncapSubTLVEgressEndpoint(netip.MustParseAddr("2001:db8::1"))
+	require.NoError(t, err)
+	for _, sub := range []TunnelEncapSubTLVInterface{
+		endpoint,
+		NewTunnelEncapSubTLVUnknown(200, []byte{1, 2}),
+		NewTunnelEncapSubTLVEncapsulation(1, []byte{1}),
+		NewTunnelEncapSubTLVProtocol(1),
+		NewTunnelEncapSubTLVColor(1),
+		NewTunnelEncapSubTLVUDPDestPort(1),
+	} {
+		size := sub.Len()
+		wire, err := sub.Serialize()
+		require.NoError(t, err)
+		assert.Equal(t, len(wire), size, "%T", sub)
+	}
+}

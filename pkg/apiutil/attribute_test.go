@@ -2014,6 +2014,12 @@ func Test_TunnelEncapSRSegmentListNoWeight(t *testing.T) {
 	assert.Nil(t, list.Weight)
 	require.Len(t, list.Segments, 1)
 	assert.Equal(t, uint32(21431<<12), list.Segments[0].GetA().Label)
+
+	rebuilt, err := UnmarshalAttribute(&api.Attribute{Attr: &api.Attribute_TunnelEncap{TunnelEncap: output}})
+	require.NoError(t, err)
+	wire, err := rebuilt.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, len(wire), rebuilt.Len())
 }
 
 func TestUnmarshalSRSegments_NilFlags(t *testing.T) {
@@ -2118,6 +2124,9 @@ func TestUnmarshalSRSegments_RoundTrip(t *testing.T) {
 		require.Len(t, result, 1)
 		seg, ok := result[0].(*bgp.SegmentTypeB)
 		require.True(t, ok)
+		wire, err := seg.Serialize()
+		require.NoError(t, err)
+		assert.Equal(t, len(wire), seg.Len())
 		assert.Equal(t, sid, seg.SID)
 		assert.Equal(t, uint8(0x80), seg.Flags)
 		require.NotNil(t, seg.SRv6EBS)
