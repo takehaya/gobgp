@@ -1103,11 +1103,21 @@ func Test_ShutdownWithoutRemoteSendsNothing(t *testing.T) {
 
 	// A Down packet on the wire means the UDP client is dialed.
 	readUntil(t, conn, bfd.StateDown)
-	sent := p.stats.txPacket.Load()
-
 	p.Stop()
 
-	assert.Equal(sent, p.stats.txPacket.Load())
+	// Stop waits for the loop. Only now is every successful write counted,
+	// including any periodic Down packets sent before shutdown ran.
+	sent := p.stats.txPacket.Load()
+	require.Positive(t, sent)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, 64)
+	for i := uint64(1); i < sent; i++ {
+		n, _, err := conn.ReadFrom(buf)
+		require.NoError(t, err)
+		var h bfd.BFDHeader
+		require.NoError(t, h.UnmarshalBinary(buf[:n]))
+		assert.Equal(bfd.StateDown, h.State)
+	}
 	assert.Equal(api.BfdSessionState_BFD_SESSION_STATE_DOWN, p.sessionState())
 }
 
