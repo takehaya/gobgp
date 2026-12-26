@@ -409,8 +409,8 @@ func (r *MUPInterworkSegmentDiscoveryRoute) DecodeFromBytes(data []byte, afi uin
 	bits := int(data[p])
 	p += 1
 	byteLen := (bits + 7) / 8
-	if len(data[p:]) < byteLen {
-		return malformedAttrListErr("prefix bytes is short")
+	if len(data[p:]) != byteLen {
+		return malformedAttrListErr("invalid Interwork Segment Discovery Route length")
 	}
 	addrLen := 4
 	if afi == AFI_IP6 {
@@ -420,9 +420,6 @@ func (r *MUPInterworkSegmentDiscoveryRoute) DecodeFromBytes(data []byte, afi uin
 		return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, "prefix length is too long")
 	}
 	b := make([]byte, addrLen)
-	if len(data) < p+byteLen {
-		return malformedAttrListErr("invalid Interwork Segment Discovery Route length")
-	}
 	copy(b[:byteLen], data[p:p+byteLen])
 	addr, ok := netip.AddrFromSlice(b)
 	if !ok {

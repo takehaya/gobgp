@@ -665,3 +665,22 @@ func Test_MUPNLRILengthOverflow(t *testing.T) {
 	_, err := n.Serialize()
 	assert.ErrorContains(err, "length mismatch")
 }
+
+func TestMUPISDExactPrefixLength(t *testing.T) {
+	rd, err := ParseRouteDistinguisher("100:100")
+	require.NoError(t, err)
+	for _, prefix := range []string{"0.0.0.0/0", "10.0.0.0/17", "2001:db8::/65"} {
+		n := NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix(prefix))
+		wire, err := n.Serialize()
+		require.NoError(t, err)
+		family := RF_MUP_IPv4
+		if n.Afi == AFI_IP6 {
+			family = RF_MUP_IPv6
+		}
+		_, err = NLRIFromSlice(family, wire)
+		require.NoError(t, err)
+		wire[3]++
+		_, err = NLRIFromSlice(family, append(wire, 0))
+		assert.Error(t, err, prefix)
+	}
+}
