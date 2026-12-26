@@ -412,21 +412,41 @@ func (c *roaClient) stop() {
 }
 
 func (c *roaClient) tryConnect() {
+	var d net.Dialer
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
 		default:
 		}
-		if conn, err := net.Dial("tcp", c.host); err != nil {
-			// better to use context with timeout
-			time.Sleep(connectRetryInterval * time.Second)
+		if conn, err := d.DialContext(c.ctx, "tcp", c.host); err != nil {
+			// stop cancels the context: end at once instead of waiting
+			// out the retry interval or a pending dial.
+			t := time.NewTimer(connectRetryInterval * time.Second)
+			select {
+			case <-c.ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
 		} else {
-			c.eventCh <- &roaEvent{
+			ev := &roaEvent{
 				EventType: roaConnected,
 				Src:       c.host,
 				conn:      conn.(*net.TCPConn),
 				timestamp: time.Now(),
+			}
+			// A stopped client hands nothing over: a new client for the
+			// same host may already be waiting for its own connection.
+			select {
+			case <-c.ctx.Done():
+				conn.Close()
+			default:
+				select {
+				case c.eventCh <- ev:
+				case <-c.ctx.Done():
+					conn.Close()
+				}
 			}
 			return
 		}

@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
@@ -185,5 +186,66 @@ func TestDeleteRpki(t *testing.T) {
 	}
 	if err := del(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A stopped client must not wait out the retry interval after a failed
+// connection attempt.
+func TestRoaClientStopEndsConnectRetry(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := ln.Addr().String()
+	ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &roaClient{host: host, eventCh: make(chan *roaEvent, 1), ctx: ctx, cancelfnc: cancel}
+	done := make(chan struct{})
+	go func() {
+		c.tryConnect()
+		close(done)
+	}()
+	// Let the first attempt fail on the closed port.
+	time.Sleep(200 * time.Millisecond)
+	c.stop()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tryConnect still waits after stop")
+	}
+}
+
+// A client stopped while it waits to report a new connection closes the
+// connection instead of handing it over.
+func TestRoaClientStopClosesUnreportedConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Nothing reads the event channel.
+	c := &roaClient{host: ln.Addr().String(), eventCh: make(chan *roaEvent), ctx: ctx, cancelfnc: cancel}
+	done := make(chan struct{})
+	go func() {
+		c.tryConnect()
+		close(done)
+	}()
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	c.stop()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tryConnect still waits to report the connection after stop")
+	}
+	_ = server.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := server.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected the client to close the connection, got %v", err)
 	}
 }
