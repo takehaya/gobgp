@@ -146,6 +146,20 @@ func Test_MUPUnknownRouteTypeIsDiscarded(t *testing.T) {
 	unreach := &PathAttributeMpUnreachNLRI{}
 	require.NoError(t, unreach.DecodeFromBytes(testMpAttr(BGP_ATTR_TYPE_MP_UNREACH_NLRI, value)))
 	assert.Empty(t, unreach.Value)
+
+	// Dropping every unknown withdrawal must not manufacture an End-of-RIB.
+	msg, err := ParseBGPMessage(testUpdate(testMpAttr(BGP_ATTR_TYPE_MP_UNREACH_NLRI, value)))
+	require.NoError(t, err)
+	_, err = msg.Serialize()
+	assert.ErrorContains(t, err, "End-of-RIB")
+
+	wire, err := NewEndOfRib(RF_MUP_IPv4).Serialize()
+	require.NoError(t, err)
+	msg, err = ParseBGPMessage(wire)
+	require.NoError(t, err)
+	eor, family := msg.Body.(*BGPUpdate).IsEndOfRib()
+	assert.True(t, eor)
+	assert.Equal(t, RF_MUP_IPv4, family)
 }
 
 func Test_MUPDirectSegmentDiscoveryRouteIPv4(t *testing.T) {
