@@ -1309,10 +1309,7 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 				fsm.outgoingConnMgr = newOutGoingConnManager(ctx, fsm, connectRetryDelay(minConnectRetryInterval))
 			} else {
 				fsm.bgpMessageStateUpdate(bgp.BGP_MSG_KEEPALIVE, false)
-				fsm.lock.Lock()
-				fsm.conn = result.conn
-				fsm.recvOpen = result.open
-				fsm.lock.Unlock()
+				fsm.useOutgoingConn(result)
 
 				// The manager that sent this connection has returned, but
 				// this function may have started a new one above, when it
@@ -1818,6 +1815,13 @@ func (fsm *fsm) closeDeconfigured(established bool) *bgp.BGPMessage {
 	}
 }
 
+func (fsm *fsm) useOutgoingConn(result outgoingConn) {
+	fsm.lock.Lock()
+	fsm.conn = result.conn
+	fsm.recvOpen = result.open
+	fsm.lock.Unlock()
+}
+
 func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
@@ -1872,10 +1876,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 			if outConn, ok := fsm.tryReceiveOutgoingConn(); ok {
 				// collision detected
 				if fsm.resolveCollision(m.Body.(*bgp.BGPOpen), fsm.conn, outConn.conn) {
-					fsm.conn = outConn.conn
-					fsm.lock.Lock()
-					fsm.recvOpen = outConn.open
-					fsm.lock.Unlock()
+					fsm.useOutgoingConn(outConn)
 				}
 			}
 
@@ -1920,10 +1921,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 			default:
 			}
 
-			fsm.lock.Lock()
-			fsm.conn = result.conn
-			fsm.recvOpen = result.open
-			fsm.lock.Unlock()
+			fsm.useOutgoingConn(result)
 
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
 			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -2073,10 +2071,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			default:
 			}
 
-			fsm.lock.Lock()
-			fsm.conn = result.conn
-			fsm.recvOpen = result.open
-			fsm.lock.Unlock()
+			fsm.useOutgoingConn(result)
 
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
 			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))

@@ -3335,3 +3335,30 @@ func TestFSMHandlerDeconfiguredBeforeEstablished(t *testing.T) {
 		})
 	}
 }
+
+// A TCP-AO socket lookup can read the connection under fsm.lock while
+// the outgoing connection wins a collision in OpenSent.
+func TestFSMOutgoingConnCollision(t *testing.T) {
+	incoming := NewMockConnection()
+	defer incoming.Close()
+	outgoing := NewMockConnection()
+	p, h := makePeerAndHandler(incoming)
+	defer cleanPeerAndHandler(p, h)
+	open := grOpen(t)
+	done := make(chan struct{})
+	go func() {
+		p.fsm.useOutgoingConn(outgoingConn{conn: outgoing, open: open})
+		close(done)
+	}()
+	p.fsm.lock.Lock()
+	conn, msg := p.fsm.conn, p.fsm.recvOpen
+	p.fsm.lock.Unlock()
+	<-done
+	if conn == outgoing {
+		require.Same(t, open, msg)
+	} else {
+		require.Same(t, incoming, conn)
+		require.Nil(t, msg)
+	}
+	require.Same(t, outgoing, p.fsm.conn)
+}
