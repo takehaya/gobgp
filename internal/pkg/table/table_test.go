@@ -1253,3 +1253,32 @@ func TestTableUpdateReportsWhetherThePathChanged(t *testing.T) {
 	assert.NotNil(t, u)
 	assert.True(t, u.Changed, "a withdrawal that removed a path is a change")
 }
+
+func TestEVPNMacIndexTracksInstalledPaths(t *testing.T) {
+	tb := NewTable(logger, bgp.RF_EVPN)
+	mac, err := net.ParseMAC("00:11:22:33:44:55")
+	require.NoError(t, err)
+	nlri, err := bgp.NewEVPNMacIPAdvertisementRoute(bgp.NewRouteDistinguisherFourOctetAS(1, 2),
+		bgp.EthernetSegmentIdentifier{}, 3, mac.String(), netip.Addr{}, []uint32{100})
+	require.NoError(t, err)
+	rt1 := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 1, true)
+	rt2 := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 2, true)
+	update := func(as uint32, withdraw bool, rt bgp.ExtendedCommunityInterface) {
+		attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt})}
+		p := NewPath(bgp.RF_EVPN, &PeerInfo{AS: as}, bgp.PathNLRI{NLRI: nlri}, withdraw, attrs, time.Now(), false)
+		p.SetDropped(withdraw)
+		tb.update(p, oc.RouteSelectionOptionsConfig{})
+	}
+	update(1, false, rt1)
+	update(2, false, rt1)
+	update(1, false, rt2)
+	require.Len(t, tb.macIndex.Get(rt1, mac), 1)
+	require.Len(t, tb.macIndex.Get(rt2, mac), 1)
+	update(2, true, rt1)
+	assert.Empty(t, tb.macIndex.Get(rt1, mac))
+	require.Len(t, tb.macIndex.Get(rt2, mac), 1)
+	update(1, true, rt2)
+	assert.Empty(t, tb.macIndex.Get(rt2, mac))
+	assert.Empty(t, tb.macIndex.mp)
+}
