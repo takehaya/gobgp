@@ -1297,6 +1297,7 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 				fsm.bgpMessageStateUpdate(m.Header.Type, false)
 				return bgp.BGP_FSM_OPENSENT, newfsmStateReason(fsmNewConnection, nil, nil)
 			}
+			conn.Close()
 			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, []byte(err.Error()))
 		case result := <-fsm.outgoingConnCh:
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()

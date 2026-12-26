@@ -3270,3 +3270,18 @@ func TestConnectLoopWaitsInOpenConfirm(t *testing.T) {
 		c.Close()
 	}
 }
+
+func TestFSMHandlerActiveClosesFailedOpen(t *testing.T) {
+	local, remote := net.Pipe()
+	defer remote.Close()
+	p, h := makePeerAndHandler(local)
+	defer cleanPeerAndHandler(p, h)
+	p.fsm.gConf.Config.RouterId = netip.MustParseAddr("10.0.0.1")
+	p.fsm.outgoingConnMgr = &outgoingConnManager{ctx: t.Context()}
+	p.fsm.connCh <- local
+	// With no reader, the OPEN write times out.
+	state, reason := h.active(t.Context())
+	require.Equal(t, bgp.BGP_FSM_IDLE, state)
+	require.Equal(t, fsmWriteFailed, reason.Type)
+	require.ErrorIs(t, local.SetDeadline(time.Time{}), io.ErrClosedPipe)
+}
