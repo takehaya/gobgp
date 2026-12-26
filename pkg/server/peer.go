@@ -849,9 +849,13 @@ func (peer *peer) hasOwnNexthop(path *table.Path, info *table.PeerInfo) bool {
 
 // handleUpdate turns an UPDATE into paths to propagate. The second return
 // value holds withdrawals for paths the Adj-RIB-In had accepted before and now
-// rejects or replaces after a router ID change. Propagate them even when a
-// prefix limit suppresses the announcements. They are kept apart from
+// rejects or replaces after a router ID change. They are kept apart from
 // the first one because the peer did not send them.
+//
+// When the UPDATE hits a prefix limit, the first return value holds only the
+// peer's withdrawals. They and the second return value have already changed
+// the Adj-RIB-In, so the caller must propagate them even though the
+// announcements are suppressed.
 func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{}) ([]*table.Path, []*table.Path, []bgp.Family, bool) {
 	m := e.MsgData.(*bgp.BGPMessage)
 	update := m.Body.(*bgp.BGPUpdate)
@@ -893,13 +897,23 @@ func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{
 		for _, af := range conf.AfiSafis {
 			if isLimit := peer.isPrefixLimit(af.State.Family, &af.PrefixLimit.Config); isLimit {
 				peer.fsm.lock.Unlock()
-				return nil, withdrawals, nil, true
+				return onlyWithdrawals(paths), withdrawals, nil, true
 			}
 		}
 		peer.fsm.lock.Unlock()
 		return paths, withdrawals, eor, false
 	}
 	return nil, nil, nil, false
+}
+
+func onlyWithdrawals(paths []*table.Path) []*table.Path {
+	var withdrawals []*table.Path
+	for _, path := range paths {
+		if path.IsWithdraw {
+			withdrawals = append(withdrawals, path)
+		}
+	}
+	return withdrawals
 }
 
 func (peer *peer) startFSM(wg *sync.WaitGroup, callback fsmCallback) {
