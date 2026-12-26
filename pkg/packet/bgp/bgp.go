@@ -16313,6 +16313,20 @@ func (t *TunnelEncapTLV) DecodeFromBytes(data []byte) error {
 		if err != nil {
 			return err
 		}
+		// The API can only represent segments A and B. Preserve a list
+		// containing another type as a single opaque sub-TLV so that no
+		// consumer sees a shorter path and the other lists stay usable.
+		if list, ok := subTlv.(*TunnelEncapSubTLVSRSegmentList); ok {
+			for _, segment := range list.Segments {
+				if _, opaque := segment.(*TunnelEncapSubTLVUnknown); opaque {
+					subTlv = &TunnelEncapSubTLVUnknown{
+						TunnelEncapSubTLV: list.TunnelEncapSubTLV,
+						Value:             value[3:list.Len()],
+					}
+					break
+				}
+			}
+		}
 		t.Value = append(t.Value, subTlv)
 		value = value[subTlv.Len():]
 	}
