@@ -842,11 +842,9 @@ func (t *TunnelEncapSubTLVSRSegmentList) DecodeFromBytes(data []byte) error {
 			segment = &SegmentTypeA{}
 		case TypeB:
 			segment = &SegmentTypeB{}
-		case TypeC, TypeD, TypeE, TypeF, TypeG, TypeH, TypeI, TypeJ, TypeK:
-			segment = &TunnelEncapSubTLVUnknown{}
 		default:
-			msg := fmt.Sprintf("Invalid SR Policy Segment List SubTLV %d", value[0])
-			return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, msg)
+			// Check the framing even when the list will be kept opaque.
+			segment = &TunnelEncapSubTLVUnknown{}
 		}
 		if err := segment.DecodeFromBytes(value); err != nil {
 			return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, err.Error())

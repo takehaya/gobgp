@@ -379,9 +379,14 @@ func Test_SRPolicyNLRIEndpointClampedToLength(t *testing.T) {
 }
 
 func TestSRPolicyOpaqueSegmentList(t *testing.T) {
-	for _, typ := range []SegmentType{TypeC, TypeD, TypeE, TypeF, TypeG, TypeH, TypeI, TypeJ, TypeK} {
+	for _, typ := range []SegmentType{TypeC, TypeD, TypeE, TypeF, TypeG, TypeH, TypeI, TypeJ, TypeK, 2, 17, 200} {
 		// The segment body is opaque, but its length must fit in the list.
-		list := NewTunnelEncapSubTLVUnknown(ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST, []byte{0, byte(typ), 2, 0, 0})
+		segment := NewTunnelEncapSubTLVUnknown(EncapSubTLVType(typ), []byte{0, 0})
+		raw, err := segment.Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := NewTunnelEncapSubTLVUnknown(ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST, append([]byte{0}, raw...))
 		tunnel := NewTunnelEncapTLV(TUNNEL_TYPE_SR_POLICY, []TunnelEncapSubTLVInterface{
 			list, NewTunnelEncapSubTLVSRPreference(0, 200),
 		})
@@ -407,7 +412,7 @@ func TestSRPolicyOpaqueSegmentList(t *testing.T) {
 		if err != nil || !bytes.Equal(again, wire) {
 			t.Errorf("segment %d: round trip got %x, %v, want %x", typ, again, err, wire)
 		}
-		wire[9]++ // length of the segment inside the first list
+		wire[4+list.Len()-3]++ // last length octet before the two segment bytes
 		if err := new(TunnelEncapTLV).DecodeFromBytes(wire); err == nil {
 			t.Errorf("segment %d: accepted truncated segment", typ)
 		}
