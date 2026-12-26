@@ -14922,13 +14922,9 @@ func parseEvpnExtended(data []byte) (ExtendedCommunityInterface, error) {
 	subType := ExtendedCommunityAttrSubType(data[1])
 	switch subType {
 	case EC_SUBTYPE_ESI_LABEL:
-		var isSingleActive bool
-		if data[2] > 0 {
-			isSingleActive = true
-		}
 		label := uint32(data[5])<<16 | uint32(data[6])<<8 | uint32(data[7])
 		return &ESILabelExtended{
-			IsSingleActive: isSingleActive,
+			IsSingleActive: data[2]&1 != 0,
 			Label:          label,
 		}, nil
 	case EC_SUBTYPE_ES_IMPORT:

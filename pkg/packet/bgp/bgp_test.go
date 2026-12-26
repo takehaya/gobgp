@@ -8100,3 +8100,11 @@ func TestEVPNIPMSISerializeLayout(t *testing.T) {
 		}
 	}
 }
+
+func TestESILabelSingleActiveFlag(t *testing.T) {
+	for _, flags := range []byte{0, 1, 2, 3, 0x80, 0xff} {
+		ec, err := ParseExtended([]byte{6, 1, flags, 0, 0, 1, 2, 3})
+		require.NoError(t, err)
+		assert.Equal(t, NewESILabelExtended(0x010203, flags&1 != 0), ec, "flags %#x", flags)
+	}
+}
