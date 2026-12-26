@@ -3713,3 +3713,34 @@ func initialUpdatePeer(t *testing.T, s *BgpServer, address string) *peer {
 	})
 	return p
 }
+
+// An UPDATE can replace a stale route and hit the prefix limit at once.
+// The limit suppresses the announcements, but the old source has already
+// disappeared from the Adj-RIB-In and session cleanup cannot withdraw it.
+func TestRestartRouterIDChangeAtPrefixLimit(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	grDown(t, s, p)
+	families := []bgp.Family{bgp.RF_IPv4_UC}
+	routes := func() []*table.Path {
+		return s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families)
+	}
+	require.Len(t, routes(), 1)
+	require.True(t, routes()[0].IsStale())
+	open := grOpen(t, grBoth(120))
+	open.Body.(*bgp.BGPOpen).ID = netip.MustParseAddr("10.0.0.2")
+	grEstablish(t, s, p, open)
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.AfiSafis[0].PrefixLimit.Config.MaxPrefixes = 1
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+
+	msg := asPathTestUpdate(t, asPathTestPath(t, p, "10.10.10.0/24", 0, 65001))
+	update := msg.Body.(*bgp.BGPUpdate)
+	extra, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.11.0/24"))
+	require.NoError(t, err)
+	update.NLRI = append(update.NLRI, bgp.PathNLRI{NLRI: extra})
+	s.handleFSMMessage(p, &fsmMsg{MsgType: fsmMsgBGPMessage, MsgData: msg, timestamp: time.Now()})
+	require.Len(t, p.fsm.adminStateCh, 1)
+	require.Empty(t, routes())
+}

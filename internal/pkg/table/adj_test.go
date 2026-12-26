@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/stretchr/testify/assert"
@@ -551,4 +552,39 @@ func TestLLGRStaleAlreadyMarked(t *testing.T) {
 	require.Len(t, pathList, 1)
 	assert.True(t, pathList[0].IsWithdraw)
 	assert.Equal(t, 1, adj.Count(families))
+}
+
+func TestRestartWithNewRouterID(t *testing.T) {
+	families := []bgp.Family{bgp.RF_IPv4_UC}
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("192.0.2.0/24"))
+	require.NoError(t, err)
+	for _, withdraw := range []bool{false, true} {
+		adj := NewAdjRib(logger, families)
+		rib := NewTable(logger, bgp.RF_IPv4_UC)
+		propagate := func(paths []*Path) {
+			for _, p := range paths {
+				rib.update(p, oc.RouteSelectionOptionsConfig{})
+			}
+		}
+		receive := func(id string, withdraw bool) {
+			info := &PeerInfo{PeerType: oc.PEER_TYPE_EXTERNAL, AS: 65001, Address: netip.MustParseAddr("192.0.2.1"), ID: netip.MustParseAddr(id)}
+			p := NewPath(bgp.RF_IPv4_UC, info, bgp.PathNLRI{NLRI: nlri}, withdraw,
+				[]bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}, time.Now(), false)
+			propagate(adj.Update([]*Path{p}))
+			propagate([]*Path{p})
+		}
+		receive("10.0.0.1", false)
+		propagate(adj.StaleAll(families))
+		require.True(t, rib.GetKnownPathList(GLOBAL_RIB_NAME, 0)[0].IsStale())
+		receive("10.0.0.2", withdraw)
+		propagate(adj.DropStale(families)) // End-of-RIB
+		paths := rib.GetKnownPathList(GLOBAL_RIB_NAME, 0)
+		t.Logf("withdraw=%v after EOR: adj=%d rib=%v", withdraw, adj.Count(families), paths)
+		assert.Len(t, paths, adj.Count(families))
+		for _, p := range paths {
+			assert.False(t, p.IsStale())
+		}
+		propagate(adj.Drop(families)) // subsequent session loss
+		assert.Empty(t, rib.GetKnownPathList(GLOBAL_RIB_NAME, 0))
+	}
 }

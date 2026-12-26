@@ -849,7 +849,8 @@ func (peer *peer) hasOwnNexthop(path *table.Path, info *table.PeerInfo) bool {
 
 // handleUpdate turns an UPDATE into paths to propagate. The second return
 // value holds withdrawals for paths the Adj-RIB-In had accepted before and now
-// rejects, which the caller must propagate as well. They are kept apart from
+// rejects or replaces after a router ID change. Propagate them even when a
+// prefix limit suppresses the announcements. They are kept apart from
 // the first one because the peer did not send them.
 func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{}) ([]*table.Path, []*table.Path, []bgp.Family, bool) {
 	m := e.MsgData.(*bgp.BGPMessage)
@@ -892,7 +893,7 @@ func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{
 		for _, af := range conf.AfiSafis {
 			if isLimit := peer.isPrefixLimit(af.State.Family, &af.PrefixLimit.Config); isLimit {
 				peer.fsm.lock.Unlock()
-				return nil, nil, nil, true
+				return nil, withdrawals, nil, true
 			}
 		}
 		peer.fsm.lock.Unlock()

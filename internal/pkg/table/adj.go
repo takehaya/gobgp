@@ -62,10 +62,8 @@ func (adj *AdjRib) SetRejected(path *Path, rejected bool) (*Path, []*Path) {
 // Update applies pathList to the Adj-RIB-In.
 //
 // It returns a withdrawal for every cached path that went from accepted to
-// rejected. The caller must feed those to the RIB. A rejected path is not a
-// candidate for route selection, so the path the same peer had installed for
-// that NLRI has to go, exactly as BGP replaces a route when the same NLRI is
-// re-advertised.
+// rejected or whose source changed on restart. The caller must feed those
+// to the RIB before propagating the new paths.
 //
 // The withdrawal is marked dropped so that the table releases the local path
 // ID, and the replacement entry is stripped of that ID. The two go together:
@@ -99,6 +97,17 @@ func (adj *AdjRib) Update(pathList []*Path) []*Path {
 		}
 		if idx != -1 {
 			old = d.knownPathList[idx]
+			// The Adj-RIB-In matches by path ID within a peer, but the
+			// RIB also matches the source, including the router ID. If it
+			// changed on restart, neither the new UPDATE nor the stale
+			// sweep at End-of-RIB will remove the old source.
+			changedSource := old.IsStale() && !old.GetSource().Equal(path.GetSource())
+			if !old.IsRejected() && (changedSource || (!path.IsWithdraw && path.IsRejected())) {
+				w := old.Clone(true)
+				w.SetDropped(true)
+				withdrawals = append(withdrawals, w)
+				path.localID = 0
+			}
 		}
 
 		if path.IsWithdraw {
@@ -119,10 +128,6 @@ func (adj *AdjRib) Update(pathList []*Path) []*Path {
 					adj.accepted[rf]++
 				} else if !old.IsRejected() && path.IsRejected() {
 					adj.accepted[rf]--
-					w := old.Clone(true)
-					w.SetDropped(true)
-					withdrawals = append(withdrawals, w)
-					path.localID = 0
 				}
 				if old.Equal(path) {
 					path.setTimestamp(old.GetTimestamp())
