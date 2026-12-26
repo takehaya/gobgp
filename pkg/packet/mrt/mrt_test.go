@@ -477,3 +477,17 @@ func FuzzDecodeFromBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestRibPaddedMUPISD(t *testing.T) {
+	data := []byte{
+		0, 0, 0, 1, 0, 1, bgp.SAFI_MUP,
+		1, 0, 1, 13, 0, 0, 0xfd, 0xe8, 0, 0, 0, 100, 24, 192, 0, 2, 0xff,
+		0, 0, // entry count follows the extra octet
+	}
+	rib, err := parseRib(data, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, 16, rib.Prefix.Len())
+	assert.Empty(t, rib.Entries)
+}

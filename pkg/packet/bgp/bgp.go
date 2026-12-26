@@ -11945,6 +11945,20 @@ func (e *unknownRouteTypeError) Error() string {
 	return e.msg
 }
 
+// NLRIFromSliceWithLen returns the decoded NLRI and the number of octets
+// it occupied in buf. A MUP ISD can be shorter when encoded again.
+func NLRIFromSliceWithLen(family Family, buf []byte, options ...*MarshallingOption) (NLRI, int, error) {
+	n, err := NLRIFromSlice(family, buf, options...)
+	if err != nil {
+		return nil, 0, err
+	}
+	if _, ok := n.(*MUPNLRI); ok {
+		// MUPNLRI.decodeFromBytes checked the header and the declared length.
+		return n, 4 + int(buf[3]), nil
+	}
+	return n, n.Len(options...), nil
+}
+
 func NLRIFromSlice(family Family, buf []byte, options ...*MarshallingOption) (nlri NLRI, err error) {
 	switch family {
 	case RF_IPv4_UC, RF_IPv4_MC, RF_IPv6_UC, RF_IPv6_MC:
@@ -13488,7 +13502,7 @@ func (p *PathAttributeMpReachNLRI) DecodeFromBytes(data []byte, options ...*Mars
 			id = binary.BigEndian.Uint32(value[:addpathLen])
 			value = value[addpathLen:]
 		}
-		prefix, err := NLRIFromSlice(family, value, options...)
+		prefix, consumed, err := NLRIFromSliceWithLen(family, value, options...)
 		var unknown *unknownRouteTypeError
 		if errors.As(err, &unknown) {
 			value = value[unknown.len:]
@@ -13497,10 +13511,10 @@ func (p *PathAttributeMpReachNLRI) DecodeFromBytes(data []byte, options ...*Mars
 		if err != nil {
 			return NewMessageError(eCode, BGP_ERROR_SUB_INVALID_NETWORK_FIELD, eData, err.Error())
 		}
-		if len(value) < prefix.Len(options...) {
+		if len(value) < consumed {
 			return NewMessageError(eCode, eSubCode, value, "prefix length is incorrect")
 		}
-		value = value[prefix.Len(options...):]
+		value = value[consumed:]
 		p.Value = append(p.Value, PathNLRI{NLRI: prefix, ID: id})
 	}
 	return nil
@@ -13707,7 +13721,7 @@ func (p *PathAttributeMpUnreachNLRI) DecodeFromBytes(data []byte, options ...*Ma
 			value = value[4:]
 		}
 
-		prefix, err := NLRIFromSlice(family, value, options...)
+		prefix, consumed, err := NLRIFromSliceWithLen(family, value, options...)
 		var unknown *unknownRouteTypeError
 		if errors.As(err, &unknown) {
 			value = value[unknown.len:]
@@ -13716,10 +13730,10 @@ func (p *PathAttributeMpUnreachNLRI) DecodeFromBytes(data []byte, options ...*Ma
 		if err != nil {
 			return NewMessageError(eCode, BGP_ERROR_SUB_INVALID_NETWORK_FIELD, eData, err.Error())
 		}
-		if prefix.Len(options...) > len(value) {
+		if consumed > len(value) {
 			return NewMessageError(eCode, eSubCode, eData, "prefix length is incorrect")
 		}
-		value = value[prefix.Len(options...):]
+		value = value[consumed:]
 		p.Value = append(p.Value, PathNLRI{NLRI: prefix, ID: id})
 	}
 	return nil
@@ -17771,7 +17785,9 @@ func (msg *BGPMessage) Serialize(options ...*MarshallingOption) ([]byte, error) 
 		return nil, err
 	}
 	length := msg.Header.Len
-	if length == 0 {
+	// A decoded UPDATE can shrink when re-encoded, e.g. when a MUP
+	// ISD carried the whole address. Keep the received header intact.
+	if length == 0 || (msg.Header.Type == BGP_MSG_UPDATE && int(length) != BGP_HEADER_LENGTH+len(b)) {
 		// RFC 8654 Section 4 + Section 6: with the BGP Extended
 		// Message Capability negotiated the cap rises to 65535 for
 		// UPDATE, NOTIFICATION and ROUTE-REFRESH; OPEN and KEEPALIVE

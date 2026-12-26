@@ -532,15 +532,15 @@ func parseRib(data []byte, family bgp.Family, isAddPath bool) (*Rib, error) {
 		data = data[3:]
 		family = bgp.NewFamily(afi, safi)
 	}
-	prefix, err := bgp.NLRIFromSlice(family, data)
+	prefix, consumed, err := bgp.NLRIFromSliceWithLen(family, data)
 	if err != nil {
 		return nil, err
 	}
 	u.Prefix = prefix
-	if len(data) < prefix.Len()+2 {
+	if len(data) < consumed+2 {
 		return nil, errors.New("not all RibIpv4Unicast message bytes available")
 	}
-	data = data[prefix.Len():]
+	data = data[consumed:]
 	entryNum := binary.BigEndian.Uint16(data[:2])
 	data = data[2:]
 	u.Entries = make([]*RibEntry, 0, entryNum)

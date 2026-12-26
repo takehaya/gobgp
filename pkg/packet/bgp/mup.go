@@ -271,7 +271,15 @@ func (n *MUPNLRI) decodeFromBytes(data []byte, options ...*MarshallingOption) er
 		return &unknownRouteTypeError{msg: err.Error(), len: 4 + int(n.Length)}
 	}
 	n.RouteTypeData = r
-	return n.RouteTypeData.DecodeFromBytes(data[:n.Length], n.Afi)
+	if err := r.DecodeFromBytes(data[:n.Length], n.Afi); err != nil {
+		return err
+	}
+	if n.RouteType == MUP_ROUTE_TYPE_INTERWORK_SEGMENT_DISCOVERY {
+		// GoBGP v3.6 and v3.7 wrote the full address. Keep only the
+		// prefix so this NLRI compares and serializes like a compact ISD.
+		n.Length = uint8(r.Len())
+	}
+	return nil
 }
 
 func (n *MUPNLRI) Serialize(options ...*MarshallingOption) ([]byte, error) {
@@ -409,7 +417,7 @@ func (r *MUPInterworkSegmentDiscoveryRoute) DecodeFromBytes(data []byte, afi uin
 	bits := int(data[p])
 	p += 1
 	byteLen := (bits + 7) / 8
-	if len(data[p:]) != byteLen {
+	if len(data[p:]) < byteLen {
 		return malformedAttrListErr("invalid Interwork Segment Discovery Route length")
 	}
 	addrLen := 4
@@ -425,7 +433,7 @@ func (r *MUPInterworkSegmentDiscoveryRoute) DecodeFromBytes(data []byte, afi uin
 	if !ok {
 		return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, fmt.Sprintf("Invalid Prefix: %x", data[p:]))
 	}
-	r.Prefix = netip.PrefixFrom(addr, bits)
+	r.Prefix = netip.PrefixFrom(addr, bits).Masked()
 	if r.Prefix.Bits() == -1 {
 		return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, fmt.Sprintf("Invalid Prefix: %s", r.Prefix))
 	}
