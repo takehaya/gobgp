@@ -4899,3 +4899,20 @@ func TestPrefixSetMatchEVPN(t *testing.T) {
 		})
 	}
 }
+
+func TestExtCommunityRemoveKeepsNonTransitive(t *testing.T) {
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+	require.NoError(t, err)
+	path := NewPath(bgp.RF_IPv4_UC, &PeerInfo{AS: 65001}, bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}, time.Now(), false)
+	keep := bgp.NewValidationExtended(bgp.VALIDATION_STATE_VALID)
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 200, true)
+	path.SetExtCommunities([]bgp.ExtendedCommunityInterface{keep, rt}, true)
+	action, err := NewExtCommunityAction(oc.SetExtCommunity{
+		Options:               "remove",
+		SetExtCommunityMethod: oc.SetExtCommunityMethod{CommunitiesList: []string{"rt:65001:200"}},
+	})
+	require.NoError(t, err)
+	got, err := action.Apply(path, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []bgp.ExtendedCommunityInterface{keep}, got.GetExtCommunities())
+}
