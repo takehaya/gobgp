@@ -266,3 +266,21 @@ func TestDisableMrt(t *testing.T) {
 	require.NoError(t, enable())
 	require.NoError(t, disable())
 }
+
+func TestMrtFileOpenFormatsOnlyBasename(t *testing.T) {
+	t.Chdir(t.TempDir())
+	dir := "logs-20060102"
+	for _, interval := range []uint64{0, 60} {
+		before := time.Now()
+		f, err := mrtFileOpen(slog.Default(), filepath.Join(dir, "2006.dump"), interval)
+		require.NoError(t, err)
+		after := time.Now()
+		require.NoError(t, f.Close())
+		assert.Equal(t, dir, filepath.Dir(f.Name()))
+		if interval == 0 {
+			assert.Equal(t, "2006.dump", filepath.Base(f.Name()))
+		} else {
+			assert.Contains(t, []string{before.Format("2006.dump"), after.Format("2006.dump")}, filepath.Base(f.Name()))
+		}
+	}
+}

@@ -34,12 +34,13 @@ messages to `/tmp/updates.dump` file in the BGP4MP format.
     file-name = "/tmp/updates.dump"
 ```
 
-Also gobgpd supports log rotation; a new dump file is created
-periodically, and the old file is renamed to a different name.  With
-the following configuration, gobgpd creates a new dump file every 180
-seconds such as `/tmp/20160510.1546.dump`. The format of a name can be
-specified in golang's
-[time](https://golang.org/pkg/time/#pkg-constants) package's format.
+When rotating dumps, gobgpd applies Go's
+[time layout](https://pkg.go.dev/time#Time.Format) to the last component of
+`file-name` only. Directory names stay literal, including any digits.
+Update dumps rotate at least 60 seconds apart, even when
+`rotation-interval` is omitted. A table dump without rotation uses the
+whole path literally. In this example, gobgpd
+opens a file such as `/tmp/log/20160510.1546.dump` every 180 seconds.
 
 ```toml
 [[mrt-dump]]
