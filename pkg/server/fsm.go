@@ -1801,6 +1801,23 @@ func (fsm *fsm) handleOpen(fmsg *fsmMsg) (bgp.FSMState, *fsmStateReason, *bgp.BG
 	panic("handleOpen was called with invalid fsmMsg")
 }
 
+// Send the queued notification on peer removal. Only an established
+// session can have negotiated the Hard Reset procedure.
+func (fsm *fsm) closeDeconfigured(established bool) *bgp.BGPMessage {
+	select {
+	case m := <-fsm.deconfiguredNotification:
+		if established {
+			m, _ = fsm.sendEstablishedNotification(m)
+		} else {
+			_ = fsm.sendNotification(fsm.conn, m)
+		}
+		return m
+	default:
+		fsm.conn.Close()
+		return nil
+	}
+}
+
 func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
@@ -1828,7 +1845,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 	for {
 		select {
 		case <-ctx.Done():
-			fsm.conn.Close()
+			fsm.closeDeconfigured(false)
 			return -1, newfsmStateReason(fsmDying, nil, nil)
 		case conn, ok := <-fsm.connCh:
 			if !ok {
@@ -2027,7 +2044,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	for {
 		select {
 		case <-ctx.Done():
-			fsm.conn.Close()
+			fsm.closeDeconfigured(false)
 			return -1, newfsmStateReason(fsmDying, nil, nil)
 		case conn, ok := <-fsm.connCh:
 			if !ok {
@@ -2550,14 +2567,7 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	for {
 		select {
 		case <-ctx.Done():
-			var m *bgp.BGPMessage
-			select {
-			case m = <-fsm.deconfiguredNotification:
-				m, _ = fsm.sendEstablishedNotification(m)
-			default:
-				// fsm.sendNotification closes the connection.
-				fsm.conn.Close()
-			}
+			m := fsm.closeDeconfigured(true)
 			return -1, newfsmStateReason(fsmDeConfigured, notificationBody(m), nil)
 		case m := <-fsm.notification:
 			m, _ = fsm.sendEstablishedNotification(m)
@@ -2785,7 +2795,14 @@ func (h *fsmHandler) loop(ctx context.Context, wg *sync.WaitGroup) {
 	default:
 	}
 	if fsm.conn != nil {
-		fsm.conn.Close()
+		// Cancellation can land between a successful handshake step
+		// and the next handler, including during the state callback.
+		switch nextState {
+		case bgp.BGP_FSM_OPENSENT, bgp.BGP_FSM_OPENCONFIRM, bgp.BGP_FSM_ESTABLISHED:
+			fsm.closeDeconfigured(oldState == bgp.BGP_FSM_ESTABLISHED)
+		default:
+			fsm.conn.Close()
+		}
 	}
 	close(fsm.connCh)
 	cleanInfiniteChannel(fsm.outgoingCh)
