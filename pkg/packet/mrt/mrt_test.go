@@ -347,6 +347,7 @@ func TestMrtRibFamilyHeaderMatchesSubtype(t *testing.T) {
 				t.Fatalf("unexpected body %T", m2.Body)
 			}
 			assert.Equal(t, r1.SequenceNumber, r2.SequenceNumber)
+			assert.Equal(t, r1.Family, r2.Family)
 			assert.Equal(t, r1.Prefix.String(), r2.Prefix.String())
 			assert.Equal(t, len(r1.Entries), len(r2.Entries))
 		})
@@ -490,4 +491,13 @@ func TestRibPaddedMUPISD(t *testing.T) {
 	}
 	assert.Equal(t, 16, rib.Prefix.Len())
 	assert.Empty(t, rib.Entries)
+	again, err := rib.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, []byte{
+		0, 0, 0, 1, 0, 1, bgp.SAFI_MUP,
+		1, 0, 1, 12, 0, 0, 0xfd, 0xe8, 0, 0, 0, 100, 24, 192, 0, 2,
+		0, 0,
+	}, again)
 }
