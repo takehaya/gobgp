@@ -162,7 +162,7 @@ func (d *sharedData) propagateBucket(path *table.Path) *sync.Mutex {
 			return &d.propagateBuckets[farm.Hash64(r.MacAddress)%uint64(len(d.propagateBuckets))]
 		}
 	}
-	// note: we can't use path.GetNlri().Serialize() here as peer.sentPaths is indexed by destLocalKey
+	// Use the same destination key as peer.sentPaths.
 	destLocalKey := path.GetDestLocalKey()
 	idx := farm.Hash64([]byte(destLocalKey.Family.String()+destLocalKey.Prefix)) % uint64(len(d.propagateBuckets))
 	return &d.propagateBuckets[idx]
@@ -192,7 +192,7 @@ type BgpServer struct {
 	bmpManager    *bmpClientManager
 	mrtManager    *mrtManager
 	roaTable      *table.ROATable // no lock of its own, so shared.mu covers it
-	uuidMap       map[string]uuid.UUID
+	uuidMap       map[string]pathUUID
 	bfdServer     *bfdServer // has its own lock
 	keychainStore *tcpAoKeychainStore
 	logger        *slog.Logger
@@ -255,7 +255,7 @@ func NewBgpServer(opt ...ServerOption) *BgpServer {
 		mgmtCh:       make(chan *mgmtOp),
 		closeCh:      make(chan struct{}),
 		watcherMap:   make(map[watchEventType][]*watcher),
-		uuidMap:      make(map[string]uuid.UUID),
+		uuidMap:      make(map[string]pathUUID),
 		roaManager:   newROAManager(roaTable, logger),
 		roaTable:     roaTable,
 		logger:       logger,
@@ -1811,7 +1811,7 @@ func (s *BgpServer) propagateUpdateToNeighbors(rib *table.TableManager, source *
 					// if the path is not filtered and the path has already been sent or land in the limit, we can send it
 					if newPath == nil {
 						bestList = []*table.Path{}
-					} else if alreadySent || targetPeer.getRoutesCount(f, newPath.GetPrefix()) < targetPeer.getAddPathSendMax(f) {
+					} else if alreadySent || targetPeer.getRoutesCount(f, newPath.GetDestLocalKey().Prefix) < targetPeer.getAddPathSendMax(f) {
 						bestList = []*table.Path{newPath}
 						if !alreadySent {
 							targetPeer.updateRoutes(newPath)
@@ -2991,8 +2991,21 @@ func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
 	return nil
 }
 
-func pathTokey(path *table.Path) string {
-	return fmt.Sprintf("%d:%s", path.RemoteID(), path.GetPrefix())
+// Keep the destination with the UUID so deletion can look up the current
+// local path without walking the RIB or retaining its attributes.
+type pathUUID struct {
+	id     uuid.UUID
+	family bgp.Family
+	nlri   bgp.NLRI
+}
+
+func pathToKey(path *table.Path) string {
+	dest := path.GetDestLocalKey()
+	if dest.Family == bgp.RF_LS {
+		// Keep binary keys disjoint from the existing decimal ID keys.
+		return fmt.Sprintf("ls:%d:%s", path.RemoteID(), dest.Prefix)
+	}
+	return fmt.Sprintf("%d:%s", path.RemoteID(), dest.Prefix)
 }
 
 func (s *BgpServer) addPathList(vrfId string, pathList []*table.Path) error {
@@ -3125,7 +3138,7 @@ func (s *BgpServer) AddPath(req apiutil.AddPathRequest) ([]apiutil.AddPathRespon
 				resps[i].Error = err
 				continue
 			}
-			s.uuidMap[pathTokey(path)] = id
+			s.uuidMap[pathToKey(path)] = pathUUID{id, path.GetFamily(), path.GetNlri()}
 			resps[i].UUID = id
 		}
 		return lastErr
@@ -3151,13 +3164,22 @@ func (s *BgpServer) DeletePath(req apiutil.DeletePathRequest) error {
 		deletePathList := make([]*table.Path, 0)
 		// delete by uuid
 		if len(req.UUIDs) > 0 {
-			for k, v := range s.uuidMap {
-				if slices.Contains(req.UUIDs, v) {
-					for _, path := range s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, s.globalRib.GetRFlist()) {
-						if path.IsLocal() && k == pathTokey(path) {
-							delete(s.uuidMap, k)
-							deletePathList = append(deletePathList, path.Clone(true))
-						}
+			for key, entry := range s.uuidMap {
+				if !slices.Contains(req.UUIDs, entry.id) {
+					continue
+				}
+				t, ok := s.globalRib.GetTable(entry.family)
+				if !ok {
+					continue
+				}
+				dst := t.GetDestination(entry.nlri)
+				if dst == nil {
+					continue
+				}
+				for _, path := range dst.GetAllKnownPathList() {
+					if path.IsLocal() && key == pathToKey(path) {
+						delete(s.uuidMap, key)
+						deletePathList = append(deletePathList, path.Clone(true))
 					}
 				}
 			}
@@ -3175,7 +3197,7 @@ func (s *BgpServer) DeletePath(req apiutil.DeletePathRequest) error {
 					deletePathList = append(deletePathList, path.Clone(true))
 				}
 			}
-			s.uuidMap = make(map[string]uuid.UUID)
+			s.uuidMap = make(map[string]pathUUID)
 		} else {
 			// Delete specified path(s)
 			if len(req.Paths) == 0 {
@@ -3189,7 +3211,7 @@ func (s *BgpServer) DeletePath(req apiutil.DeletePathRequest) error {
 				if err := s.fixupApiPath(req.VRFID, []*table.Path{path}); err != nil {
 					return err
 				}
-				delete(s.uuidMap, pathTokey(path))
+				delete(s.uuidMap, pathToKey(path))
 				deletePathList = append(deletePathList, path)
 			}
 		}

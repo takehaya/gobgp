@@ -635,7 +635,7 @@ func TestGRPCAddPathUpdatesUUIDMap(t *testing.T) {
 	assert.NoError(err)
 	assert.Len(s.uuidMap, 1)
 	for _, v := range s.uuidMap {
-		assert.Equal(id, v)
+		assert.Equal(id, v.id)
 	}
 }
 

@@ -89,10 +89,10 @@ func NewBitmap(size int) *Bitmap {
 }
 
 type originInfo struct {
-	nlri       bgp.NLRI
-	nlriString string
-	source     *PeerInfo
-	timestamp  int64
+	nlri      bgp.NLRI
+	destKey   string
+	source    *PeerInfo
+	timestamp int64
 	// stale is the only field written after the path has been handed to
 	// another goroutine. AdjRib.StaleAll writes it through Path.root() while
 	// the watcher goroutines read it with IsStale(), and no lock covers both
@@ -186,6 +186,19 @@ func NewPathDestLocalKey(f bgp.Family, destPrefix string) *PathDestLocalKey {
 	}
 }
 
+// destinationKey is cached once per origin and shared by advertisements,
+// withdrawals and ADD-PATH limits. An LS display string omits descriptors
+// that are part of the destination, so use the same bytes as the RIB.
+func destinationKey(nlri bgp.NLRI) string {
+	if nlri == nil {
+		return ""
+	}
+	if _, ok := nlri.(*bgp.LsAddrPrefix); ok {
+		return string(addrPrefixOnlySerialize(nlri))
+	}
+	return nlri.String()
+}
+
 var localSource = &PeerInfo{}
 
 func NewPath(family bgp.Family, source *PeerInfo, pathnlri bgp.PathNLRI, isWithdraw bool, pattrs []bgp.PathAttributeInterface, timestamp time.Time, noImplicitWithdraw bool) *Path {
@@ -195,15 +208,11 @@ func NewPath(family bgp.Family, source *PeerInfo, pathnlri bgp.PathNLRI, isWithd
 	if !isWithdraw && pattrs == nil {
 		return nil
 	}
-	nlriString := ""
-	if pathnlri.NLRI != nil {
-		nlriString = pathnlri.NLRI.String()
-	}
 	pattrs, nh := extractNexthops(pattrs)
 	return &Path{
 		info: &originInfo{
 			nlri:               pathnlri.NLRI,
-			nlriString:         nlriString,
+			destKey:            destinationKey(pathnlri.NLRI),
 			source:             source,
 			timestamp:          timestamp.Unix(),
 			noImplicitWithdraw: noImplicitWithdraw,
@@ -879,7 +888,7 @@ func (path *Path) GetLocalKey() PathLocalKey {
 func (path *Path) GetDestLocalKey() PathDestLocalKey {
 	return PathDestLocalKey{
 		Family: path.GetFamily(),
-		Prefix: path.OriginInfo().nlriString,
+		Prefix: path.OriginInfo().destKey,
 	}
 }
 
@@ -1504,7 +1513,7 @@ func (v *Vrf) ToGlobalPath(path *Path) error {
 	}
 	// The NLRI now carries the RD, so the string that the destination keys
 	// such as GetDestLocalKey are built from has to follow it.
-	path.OriginInfo().nlriString = path.OriginInfo().nlri.String()
+	path.OriginInfo().destKey = destinationKey(path.GetNlri())
 	path.SetExtCommunities(v.ExportRt, false)
 	path.SetNexthop(nh)
 	return nil
