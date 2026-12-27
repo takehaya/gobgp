@@ -192,7 +192,7 @@ type BgpServer struct {
 	bmpManager    *bmpClientManager
 	mrtManager    *mrtManager
 	roaTable      *table.ROATable // no lock of its own, so shared.mu covers it
-	uuidMap       map[string]pathUUID
+	uuidMap       map[pathUUIDKey]pathUUID
 	bfdServer     *bfdServer // has its own lock
 	keychainStore *tcpAoKeychainStore
 	logger        *slog.Logger
@@ -255,7 +255,7 @@ func NewBgpServer(opt ...ServerOption) *BgpServer {
 		mgmtCh:       make(chan *mgmtOp),
 		closeCh:      make(chan struct{}),
 		watcherMap:   make(map[watchEventType][]*watcher),
-		uuidMap:      make(map[string]pathUUID),
+		uuidMap:      make(map[pathUUIDKey]pathUUID),
 		roaManager:   newROAManager(roaTable, logger),
 		roaTable:     roaTable,
 		logger:       logger,
@@ -2991,21 +2991,21 @@ func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
 	return nil
 }
 
-// Keep the destination with the UUID so deletion can look up the current
-// local path without walking the RIB or retaining its attributes.
-type pathUUID struct {
-	id     uuid.UUID
-	family bgp.Family
-	nlri   bgp.NLRI
+// An injected path is identified by its destination (including the family)
+// and the ADD-PATH identifier supplied by the caller.
+type pathUUIDKey struct {
+	table.PathDestLocalKey
+	remoteID uint32
 }
 
-func pathToKey(path *table.Path) string {
-	dest := path.GetDestLocalKey()
-	if dest.Family == bgp.RF_LS {
-		// Keep binary keys disjoint from the existing decimal ID keys.
-		return fmt.Sprintf("ls:%d:%s", path.RemoteID(), dest.Prefix)
-	}
-	return fmt.Sprintf("%d:%s", path.RemoteID(), dest.Prefix)
+// Keep the NLRI for a direct RIB lookup without retaining path attributes.
+type pathUUID struct {
+	id   uuid.UUID
+	nlri bgp.NLRI
+}
+
+func pathToKey(path *table.Path) pathUUIDKey {
+	return pathUUIDKey{path.GetDestLocalKey(), path.RemoteID()}
 }
 
 func (s *BgpServer) addPathList(vrfId string, pathList []*table.Path) error {
@@ -3138,7 +3138,7 @@ func (s *BgpServer) AddPath(req apiutil.AddPathRequest) ([]apiutil.AddPathRespon
 				resps[i].Error = err
 				continue
 			}
-			s.uuidMap[pathToKey(path)] = pathUUID{id, path.GetFamily(), path.GetNlri()}
+			s.uuidMap[pathToKey(path)] = pathUUID{id, path.GetNlri()}
 			resps[i].UUID = id
 		}
 		return lastErr
@@ -3168,7 +3168,7 @@ func (s *BgpServer) DeletePath(req apiutil.DeletePathRequest) error {
 				if !slices.Contains(req.UUIDs, entry.id) {
 					continue
 				}
-				t, ok := s.globalRib.GetTable(entry.family)
+				t, ok := s.globalRib.GetTable(key.Family)
 				if !ok {
 					continue
 				}
@@ -3194,10 +3194,15 @@ func (s *BgpServer) DeletePath(req apiutil.DeletePathRequest) error {
 			}
 			for _, path := range s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families) {
 				if path.IsLocal() {
+					if req.DeleteFamily != nil {
+						delete(s.uuidMap, pathToKey(path))
+					}
 					deletePathList = append(deletePathList, path.Clone(true))
 				}
 			}
-			s.uuidMap = make(map[string]pathUUID)
+			if req.DeleteFamily == nil {
+				clear(s.uuidMap)
+			}
 		} else {
 			// Delete specified path(s)
 			if len(req.Paths) == 0 {

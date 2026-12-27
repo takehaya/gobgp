@@ -7307,3 +7307,58 @@ func TestAdminStateRequestQueueFull(t *testing.T) {
 		return len(peer.fsm.adminStateCh) == 0 && peer.AdminState() == adminStateUp
 	}, 10*time.Second, 10*time.Millisecond)
 }
+
+func TestDeletePathUUIDIdentity(t *testing.T) {
+	s := runNewServer(t, 65001, "192.0.2.1", -1)
+	defer s.Stop()
+	addVrf(t, s, "blue", "65001:1", nil, []string{"65001:1"}, 1)
+
+	add := func(family bgp.Family, vrf string, id uint32) uuid.UUID {
+		t.Helper()
+		nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("192.0.2.0/24"))
+		require.NoError(t, err)
+		nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+		require.NoError(t, err)
+		resp, err := s.AddPath(apiutil.AddPathRequest{VRFID: vrf, Paths: []*apiutil.Path{{
+			Family: family, Nlri: nlri, RemoteID: id,
+			Attrs: []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), nh},
+		}}})
+		require.NoError(t, err)
+		return resp[0].UUID
+	}
+	remove := func(id uuid.UUID) error {
+		return s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}})
+	}
+	paths := func(family bgp.Family) []*table.Path {
+		return s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, []bgp.Family{family})
+	}
+
+	uc := add(bgp.RF_IPv4_UC, "", 0)
+	mc := add(bgp.RF_IPv4_MC, "", 0)
+	require.NoError(t, remove(uc))
+	require.Empty(t, paths(bgp.RF_IPv4_UC))
+	require.Len(t, paths(bgp.RF_IPv4_MC), 1)
+	require.NoError(t, remove(mc))
+	require.Empty(t, paths(bgp.RF_IPv4_MC))
+
+	// A family-wide withdrawal must leave UUIDs in other families usable.
+	family := bgp.RF_IPv4_UC
+	add(family, "", 0)
+	mc = add(bgp.RF_IPv4_MC, "", 0)
+	require.NoError(t, s.DeletePath(apiutil.DeletePathRequest{DeleteAll: true, DeleteFamily: &family}))
+	require.Empty(t, paths(family))
+	require.NoError(t, remove(mc))
+
+	old := add(bgp.RF_IPv4_UC, "blue", 7)
+	other := add(bgp.RF_IPv4_UC, "blue", 8)
+	replacement := add(bgp.RF_IPv4_UC, "blue", 7)
+	require.Error(t, remove(old))
+	require.Len(t, paths(bgp.RF_IPv4_VPN), 2)
+	require.NoError(t, remove(replacement))
+	left := paths(bgp.RF_IPv4_VPN)
+	require.Len(t, left, 1)
+	require.Equal(t, uint32(8), left[0].RemoteID())
+	require.NoError(t, remove(other))
+	require.Empty(t, paths(bgp.RF_IPv4_VPN))
+	require.Empty(t, s.uuidMap)
+}
