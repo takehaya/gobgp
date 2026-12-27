@@ -8139,3 +8139,11 @@ func TestTunnelSubTLVConstructedLength(t *testing.T) {
 		assert.Equal(t, len(wire), size, "%T", sub)
 	}
 }
+
+func TestLsEndXSIDRejectMultipleSIDs(t *testing.T) {
+	tlv := NewLsTLVSrv6EndXSID(&LsSrv6EndXSID{
+		SIDs: []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")},
+	})
+	_, err := tlv.Serialize()
+	assert.Error(t, err)
+}

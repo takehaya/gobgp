@@ -1387,7 +1387,10 @@ func UnmarshalLsAttribute(a *api.LsAttribute) (*bgp.LsAttribute, error) {
 		if a.Link.Srv6EndXSid != nil {
 			sids := make([]netip.Addr, 0, len(a.Link.Srv6EndXSid.Sids))
 			for _, s := range a.Link.Srv6EndXSid.Sids {
-				addr, _ := netip.ParseAddr(s)
+				addr, err := netip.ParseAddr(s)
+				if err != nil || !addr.Is6() || addr.Zone() != "" {
+					return nil, fmt.Errorf("invalid SRv6 End.X SID %q", s)
+				}
 				sids = append(sids, addr)
 			}
 			var srv6SIDStructure bgp.LsSrv6SIDStructure

@@ -6408,8 +6408,13 @@ func NewLsAttributeTLVs(lsAttr *LsAttribute) []LsTLVInterface {
 	if lsAttr.Link.SrAdjacencySID != nil {
 		tlvs = append(tlvs, NewLsTLVAdjacencySID(lsAttr.Link.SrAdjacencySID))
 	}
-	if lsAttr.Link.Srv6EndXSID != nil && len(lsAttr.Link.Srv6EndXSID.SIDs) > 0 {
-		tlvs = append(tlvs, NewLsTLVSrv6EndXSID(lsAttr.Link.Srv6EndXSID))
+	// The API groups SIDs with shared fields. RFC 9514 carries one per TLV.
+	if endX := lsAttr.Link.Srv6EndXSID; endX != nil {
+		for _, sid := range endX.SIDs {
+			one := *endX
+			one.SIDs = []netip.Addr{sid}
+			tlvs = append(tlvs, NewLsTLVSrv6EndXSID(&one))
+		}
 	}
 
 	if lsAttr.Prefix.IGPFlags != nil {
@@ -9607,13 +9612,7 @@ type LsTLVSrv6EndXSID struct {
 }
 
 func NewLsTLVSrv6EndXSID(l *LsSrv6EndXSID) *LsTLVSrv6EndXSID {
-	var length uint16 = 6
-
-	sids := []netip.Addr{}
-	for _, sid := range l.SIDs {
-		sids = append(sids, sid)
-		length += 16 // each SID is 16 bytes
-	}
+	var length uint16 = 22 // six fixed octets and one IPv6 SID
 
 	srv6SIDStructure := LsTLVSrv6SIDStructure{
 		LsTLV: LsTLV{
@@ -9641,7 +9640,7 @@ func NewLsTLVSrv6EndXSID(l *LsSrv6EndXSID) *LsTLVSrv6EndXSID {
 		Algorithm:        l.Algorithm,
 		Weight:           l.Weight,
 		Reserved:         l.Reserved,
-		SIDs:             sids,
+		SIDs:             slices.Clone(l.SIDs),
 		Srv6SIDStructure: srv6SIDStructure,
 	}
 }
@@ -9697,7 +9696,7 @@ func (l *LsTLVSrv6EndXSID) DecodeFromBytes(data []byte) error {
 
 	value = value[6:]
 
-	// parse variable data: SIDs followed by Sub-TLVs
+	// One SID followed by optional sub-TLVs.
 	return l.parseVariableData(value)
 }
 
@@ -9746,7 +9745,10 @@ func (l *LsTLVSrv6EndXSID) parseSubTLVs(data []byte) error {
 }
 
 func (l *LsTLVSrv6EndXSID) Serialize() ([]byte, error) {
-	buf := make([]byte, 0)
+	if len(l.SIDs) != 1 || !l.SIDs[0].Is6() {
+		return nil, fmt.Errorf("SRv6 End.X SID TLV requires exactly one IPv6 SID")
+	}
+	buf := make([]byte, 0, 22)
 
 	temp := make([]byte, 2)
 	binary.BigEndian.PutUint16(temp, l.EndpointBehavior)
@@ -9756,9 +9758,7 @@ func (l *LsTLVSrv6EndXSID) Serialize() ([]byte, error) {
 	buf = append(buf, l.Weight)
 	buf = append(buf, l.Reserved)
 
-	for _, sid := range l.SIDs {
-		buf = append(buf, sid.AsSlice()...)
-	}
+	buf = append(buf, l.SIDs[0].AsSlice()...)
 
 	if len(l.wireSubTLVs) != 0 && l.wireStructure == l.Srv6SIDStructure {
 		return l.LsTLV.Serialize(append(buf, l.wireSubTLVs...))
@@ -11401,6 +11401,7 @@ type PathAttributeLs struct {
 
 func (p *PathAttributeLs) Extract() *LsAttribute {
 	l := &LsAttribute{}
+	var endXSIDs []netip.Addr
 
 	for _, tlv := range p.TLVs {
 		switch v := tlv.(type) {
@@ -11487,7 +11488,11 @@ func (p *PathAttributeLs) Extract() *LsAttribute {
 			})
 
 		case *LsTLVSrv6EndXSID:
+			// The structured API has one set of shared fields. Keep the
+			// last TLV's fields as before and all SIDs in wire order.
+			endXSIDs = append(endXSIDs, v.SIDs...)
 			l.Link.Srv6EndXSID = v.Extract()
+			l.Link.Srv6EndXSID.SIDs = endXSIDs
 
 		case *LsTLVIGPFlags:
 			l.Prefix.IGPFlags = v.Extract()
