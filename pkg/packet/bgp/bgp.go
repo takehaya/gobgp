@@ -9600,6 +9600,10 @@ type LsTLVSrv6EndXSID struct {
 	Reserved         uint8
 	SIDs             []netip.Addr
 	Srv6SIDStructure LsTLVSrv6SIDStructure
+
+	// Preserve unrecognized sub-TLVs and their order for propagation.
+	wireSubTLVs   []byte
+	wireStructure LsTLVSrv6SIDStructure
 }
 
 func NewLsTLVSrv6EndXSID(l *LsSrv6EndXSID) *LsTLVSrv6EndXSID {
@@ -9698,24 +9702,17 @@ func (l *LsTLVSrv6EndXSID) DecodeFromBytes(data []byte) error {
 }
 
 func (l *LsTLVSrv6EndXSID) parseVariableData(data []byte) error {
-	pos := 0
-
-	// if data length is not multiple of 16, there must be Sub-TLVs at the end
-	dataLen := len(data)
-	sidDataLen := dataLen / 16 * 16
-
-	for pos < sidDataLen {
-		sid := make([]byte, 16)
-		copy(sid, data[pos:pos+16])
-		addr, _ := netip.AddrFromSlice(sid)
-		l.SIDs = append(l.SIDs, addr)
-		pos += 16
+	// RFC 9514 has one 16-octet SID, followed by optional sub-TLVs.
+	if len(data) < 16 {
+		return malformedAttrListErr("missing SRv6 End.X SID")
 	}
-
-	if pos < dataLen {
-		return l.parseSubTLVs(data[pos:])
+	l.SIDs = []netip.Addr{netip.AddrFrom16([16]byte(data))}
+	l.Srv6SIDStructure = LsTLVSrv6SIDStructure{}
+	if err := l.parseSubTLVs(data[16:]); err != nil {
+		return err
 	}
-
+	l.wireSubTLVs = bytes.Clone(data[16:])
+	l.wireStructure = l.Srv6SIDStructure
 	return nil
 }
 
@@ -9731,20 +9728,20 @@ func (l *LsTLVSrv6EndXSID) parseSubTLVs(data []byte) error {
 		switch tlvType {
 		case LS_TLV_SRV6_SID_STRUCTURE:
 			if tlvLen != 4 {
-				data = data[need:]
-				continue
+				return malformedAttrListErr("invalid SID Structure length")
 			}
 			l.Srv6SIDStructure.LocalBlock = data[4]
 			l.Srv6SIDStructure.LocalNode = data[5]
 			l.Srv6SIDStructure.LocalFunc = data[6]
 			l.Srv6SIDStructure.LocalArg = data[7]
-		default:
-			// TODO: handle unknown Sub-TLVs
 		}
 
 		data = data[need:]
 	}
 
+	if len(data) != 0 {
+		return malformedAttrListErr("truncated SRv6 End.X SID sub-TLV header")
+	}
 	return nil
 }
 
@@ -9763,6 +9760,9 @@ func (l *LsTLVSrv6EndXSID) Serialize() ([]byte, error) {
 		buf = append(buf, sid.AsSlice()...)
 	}
 
+	if len(l.wireSubTLVs) != 0 && l.wireStructure == l.Srv6SIDStructure {
+		return l.LsTLV.Serialize(append(buf, l.wireSubTLVs...))
+	}
 	return l.serializeSubTLVs(buf)
 }
 
@@ -10819,19 +10819,9 @@ func (l *LsTLVNodeDescriptor) decodeFromBytes(data []byte, srPolicy bool) error 
 			if srPolicy {
 				subTLV = &LsTLVLocalIPv6RouterID{}
 			}
-		default:
-			if srPolicy {
-				subTLV = &lsTLVUnknown{}
-			}
 		}
-
 		if subTLV == nil {
-			// Unknown sub-TLVs are skipped.
-			if sub.Len() > len(tlv) {
-				return malformedAttrListErr("sub-TLV length exceeds parent TLV length")
-			}
-			tlv = tlv[sub.Len():]
-			continue
+			subTLV = &lsTLVUnknown{}
 		}
 
 		if err := subTLV.DecodeFromBytes(tlv); err != nil {
@@ -11137,6 +11127,11 @@ type LsAddrPrefix struct {
 	Type   LsNLRIType
 	Length uint16
 	NLRI   LsNLRIInterface
+
+	// The RIB keys BGP-LS destinations by their entire wire NLRI. Some
+	// descriptors have no representation in the decoded model. Retain the
+	// original only in that case, and use it while the model is unchanged.
+	wire, decoded []byte
 }
 
 func (l *LsAddrPrefix) Len(...*MarshallingOption) int {
@@ -11196,7 +11191,14 @@ func (l *LsAddrPrefix) decodeFromBytes(data []byte, options ...*MarshallingOptio
 		if len(data) < 4+int(l.Length) {
 			return malformedAttrListErr("Malformed BGP-LS NLRI: declared length exceeds available data")
 		}
-		return l.NLRI.DecodeFromBytes(data[4 : 4+int(l.Length)])
+		raw := data[:4+int(l.Length)]
+		if err := l.NLRI.DecodeFromBytes(raw[4:]); err != nil {
+			return err
+		}
+		l.wire, l.decoded = nil, nil
+		if encoded, err := l.Serialize(); err == nil && !bytes.Equal(encoded, raw) {
+			l.wire, l.decoded = bytes.Clone(raw), encoded
+		}
 	}
 
 	return nil
@@ -11217,6 +11219,9 @@ func (l *LsAddrPrefix) Serialize(options ...*MarshallingOption) ([]byte, error) 
 	binary.BigEndian.PutUint16(buf[2:4], uint16(len(ser)))
 	copy(buf[4:], ser)
 
+	if l.wire != nil && bytes.Equal(buf, l.decoded) {
+		return bytes.Clone(l.wire), nil
+	}
 	return buf, nil
 }
 
@@ -11766,6 +11771,9 @@ func (p *PathAttributeLs) DecodeFromBytes(data []byte, options ...*MarshallingOp
 		p.TLVs = append(p.TLVs, tlv)
 	}
 
+	if len(tlvs) != 0 {
+		return malformedAttrListErr("truncated BGP-LS TLV header")
+	}
 	return nil
 }
 

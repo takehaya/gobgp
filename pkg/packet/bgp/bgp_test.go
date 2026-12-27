@@ -6813,10 +6813,10 @@ func Test_LsTLVNodeDescriptor_UnknownSubTLV(t *testing.T) {
 				0x01, 0x00, 0x00, 0x1a, // Local Node Desc TLV, value length=26
 				0x02, 0x00, 0x00, 0x04, 0x07, 0x07, 0x07, 0x07, // TLV ASN: 117901063
 				0x02, 0x03, 0x00, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // TLV IGP Router ID: 0102.0304.0506
-				0x0f, 0xff, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, // Unknown sub-TLV (type 0x0fff): must be skipped
+				0x0f, 0xff, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, // Unknown sub-TLV (type 0x0fff): must survive
 			},
 			wantLength:     26,
-			wantSubTLVsLen: 2,
+			wantSubTLVsLen: 3,
 		},
 		{
 			// Per RFC 7752 Section 3.2.1.4 sub-TLVs in a Node Descriptor must be in
@@ -6827,11 +6827,11 @@ func Test_LsTLVNodeDescriptor_UnknownSubTLV(t *testing.T) {
 				0x01, 0x00, 0x00, 0x20, // Local Node Desc TLV, value length=32
 				0x02, 0x00, 0x00, 0x04, 0x07, 0x07, 0x07, 0x07, // TLV ASN: 117901063
 				0x02, 0x03, 0x00, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // TLV IGP Router ID: 0102.0304.0506
-				0x0f, 0xfe, 0x00, 0x02, 0x01, 0x02, // Unknown sub-TLV #1 (type 0x0ffe): must be skipped
-				0x0f, 0xff, 0x00, 0x04, 0x03, 0x04, 0x05, 0x06, // Unknown sub-TLV #2 (type 0x0fff): must be skipped
+				0x0f, 0xfe, 0x00, 0x02, 0x01, 0x02, // Unknown sub-TLV #1 (type 0x0ffe): must survive
+				0x0f, 0xff, 0x00, 0x04, 0x03, 0x04, 0x05, 0x06, // Unknown sub-TLV #2 (type 0x0fff): must survive
 			},
 			wantLength:     32,
-			wantSubTLVsLen: 2,
+			wantSubTLVsLen: 4,
 		},
 	}
 
@@ -6842,8 +6842,8 @@ func Test_LsTLVNodeDescriptor_UnknownSubTLV(t *testing.T) {
 			assert.NoError(tlv.DecodeFromBytes(tt.data))
 			// unknown sub-TLVs in the default branch.
 			assert.Equal(tt.wantLength, tlv.Length,
-				"parent TLV Length must not be mutated when skipping unknown sub-TLVs")
-			// Known sub-TLVs must still be captured.
+				"parent TLV Length must not be mutated when retaining unknown sub-TLVs")
+			// Unknown sub-TLVs also contribute to the destination key.
 			assert.Len(tlv.SubTLVs, tt.wantSubTLVsLen)
 		})
 	}
