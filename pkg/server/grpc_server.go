@@ -16,6 +16,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -242,6 +243,24 @@ func toPathAPI(binNlri []byte, binPattrs [][]byte, anyNlri *api.NLRI, anyPattrs 
 	return p
 }
 
+// LS descriptors can be absent from the structured API. Include the wire
+// NLRI only when a client returning this path would change the destination.
+// GetNativeNlri uses the binary form first, including on DeletePath.
+func lsBinaryFallback(nlri *bgp.LsAddrPrefix, structured *api.NLRI) []byte {
+	wire, err := nlri.Serialize()
+	if err != nil {
+		return nil
+	}
+	decoded, err := apiutil.UnmarshalNLRI(bgp.RF_LS, structured)
+	if err != nil {
+		return wire
+	}
+	if b, err := decoded.Serialize(); err == nil && bytes.Equal(wire, b) {
+		return nil
+	}
+	return wire
+}
+
 func toPathApi(path *apiutil.Path, onlyBinary, nlriBinary, attributeBinary bool) *api.Path {
 	var (
 		anyNlri   *api.NLRI
@@ -257,6 +276,8 @@ func toPathApi(path *apiutil.Path, onlyBinary, nlriBinary, attributeBinary bool)
 	var binNlri []byte
 	if nlri != nil && (onlyBinary || nlriBinary) {
 		binNlri, _ = nlri.Serialize()
+	} else if ls, ok := nlri.(*bgp.LsAddrPrefix); ok {
+		binNlri = lsBinaryFallback(ls, anyNlri)
 	}
 	var binPattrs [][]byte
 	if onlyBinary || attributeBinary {
@@ -536,13 +557,24 @@ func api2Path(resource api.TableType, path *api.Path) (*table.Path, error) {
 }
 
 func api2apiutilPath(path *api.Path) (*apiutil.Path, error) {
+	return decodeAPIPath(path, false)
+}
+
+func decodeAPIPath(path *api.Path, deleting bool) (*apiutil.Path, error) {
 	nlri, err := apiutil.GetNativeNlri(path)
 	if err != nil {
 		return nil, fmt.Errorf("invalid nlri: %w", err)
 	}
-	attrs, err := apiutil.GetNativePathAttributes(path)
-	if err != nil {
-		return nil, fmt.Errorf("invalid path attributes: %w", err)
+	// A listed LS path may have the same lossy NLRI inside MP_REACH.
+	// Its structured form can even be undecodable. A withdrawal with the
+	// binary NLRI needs only the destination and source identifiers.
+	binaryLSWithdraw := deleting && len(path.NlriBinary) > 0 && apiutil.ToFamily(path.Family) == bgp.RF_LS
+	var attrs []bgp.PathAttributeInterface
+	if !binaryLSWithdraw {
+		attrs, err = apiutil.GetNativePathAttributes(path)
+		if err != nil {
+			return nil, fmt.Errorf("invalid path attributes: %w", err)
+		}
 	}
 	// source is optional
 	src, _ := netip.ParseAddr(path.SourceId)
@@ -554,7 +586,7 @@ func api2apiutilPath(path *api.Path) (*apiutil.Path, error) {
 		Age:                path.Age.GetSeconds(),
 		Best:               path.Best,
 		Stale:              path.Stale,
-		Withdrawal:         path.IsWithdraw,
+		Withdrawal:         binaryLSWithdraw || path.IsWithdraw,
 		PeerASN:            path.SourceAsn,
 		PeerID:             src,
 		PeerAddress:        neighbor,
@@ -597,7 +629,7 @@ func (s *server) DeletePath(ctx context.Context, r *api.DeletePathRequest) (*api
 		var pathList []*apiutil.Path
 		if len(r.Uuid) == 0 {
 			if r.Path != nil {
-				path, err := api2apiutilPath(r.Path)
+				path, err := decodeAPIPath(r.Path, true)
 				if err != nil {
 					return err
 				}

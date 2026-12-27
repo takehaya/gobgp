@@ -29,6 +29,11 @@ func lsNodePath(t *testing.T, value byte) *apiutil.Path {
 		raw[3] += 5
 		raw = append(raw, 0xee, 0xff, 0, 1, value)
 	}
+	return lsPathFromWire(t, raw)
+}
+
+func lsPathFromWire(t *testing.T, raw []byte) *apiutil.Path {
+	t.Helper()
 	n, err := bgp.NLRIFromSlice(bgp.RF_LS, raw)
 	require.NoError(t, err)
 	reach, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_LS, []bgp.PathNLRI{{NLRI: n}}, netip.MustParseAddr("192.0.2.1"))
@@ -89,6 +94,58 @@ func TestLSDeleteByUUID(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, listLSNodes(t, rpc), 1)
 	_, err = rpc.DeletePath(context.Background(), &api.DeletePathRequest{Uuid: b.Uuid})
+	require.NoError(t, err)
+	require.Empty(t, listLSNodes(t, rpc))
+}
+
+func TestLSDeleteListedPath(t *testing.T) {
+	s := runNewServer(t, 65001, "192.0.2.1", -1)
+	defer s.Stop()
+	rpc := &server{bgpServer: s}
+	addLSNode(t, rpc, 1)
+	paths := listLSNodes(t, rpc)
+	require.Len(t, paths, 1)
+	listed := paths[0]
+	require.NotNil(t, listed.Nlri)
+	want, err := lsNodePath(t, 1).Nlri.Serialize()
+	require.NoError(t, err)
+	require.Equal(t, want, listed.NlriBinary)
+
+	addLSNode(t, rpc, 0)
+	_, err = rpc.DeletePath(context.Background(), &api.DeletePathRequest{Path: listed})
+	require.NoError(t, err)
+	paths = listLSNodes(t, rpc)
+	require.Len(t, paths, 1)
+	require.NotNil(t, paths[0].Nlri)
+	require.Nil(t, paths[0].NlriBinary)
+	n, err := apiutil.GetNativeNlri(paths[0])
+	require.NoError(t, err)
+	got, err := n.Serialize()
+	require.NoError(t, err)
+	want, err = lsNodePath(t, 0).Nlri.Serialize()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// An IPv4-mapped IPv6 /128 cannot be decoded from the dotted IPv4
+// string in the structured prefix descriptor, including in MP_REACH.
+func TestLSDeleteListedBinaryPrefix(t *testing.T) {
+	s := runNewServer(t, 65001, "192.0.2.1", -1)
+	defer s.Stop()
+	rpc := &server{bgpServer: s}
+	p := lsNodePath(t, 0)
+	raw, err := p.Nlri.Serialize()
+	require.NoError(t, err)
+	raw[1] = 4 // IPv6 Prefix
+	raw = append(raw, 1, 9, 0, 17, 128)
+	raw = append(raw, netip.MustParseAddr("::ffff:192.0.2.1").AsSlice()...)
+	raw[3] = byte(len(raw) - 4)
+	_, err = s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{lsPathFromWire(t, raw)}})
+	require.NoError(t, err)
+	paths := listLSNodes(t, rpc)
+	require.Len(t, paths, 1)
+	require.Equal(t, raw, paths[0].NlriBinary)
+	_, err = rpc.DeletePath(context.Background(), &api.DeletePathRequest{Path: paths[0]})
 	require.NoError(t, err)
 	require.Empty(t, listLSNodes(t, rpc))
 }
