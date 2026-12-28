@@ -2377,11 +2377,11 @@ func (s *BgpServer) handleFSMMessage(peer *peer, e *fsmMsg) {
 
 			// Always clear EndOfRibReceived state on PeerDown
 			peer.fsm.lock.Lock()
-			conf = peer.fsm.pConf.ReadCopy()
-			for i := range conf.AfiSafis {
-				conf.AfiSafis[i].MpGracefulRestart.State.EndOfRibReceived = false
+			down := peer.fsm.pConf.ReadCopy()
+			for i := range down.AfiSafis {
+				down.AfiSafis[i].MpGracefulRestart.State.EndOfRibReceived = false
 			}
-			peer.fsm.pConf.Update(&conf)
+			peer.fsm.pConf.Update(&down)
 			peer.prefixLimitWarned = make(map[bgp.Family]bool)
 			peer.fsm.lock.Unlock()
 
@@ -2391,9 +2391,9 @@ func (s *BgpServer) handleFSMMessage(peer *peer, e *fsmMsg) {
 			s.resetAdvertisedRoutes(peer)
 			s.dropAdjRIBIn(peer, dropFamilies)
 
-			if conf.Config.PeerAs == 0 {
+			if down.Config.PeerAs == 0 {
 				peer.fsm.lock.Lock()
-				conf = peer.fsm.pConf.ReadCopy()
+				conf := peer.fsm.pConf.ReadCopy()
 				conf.State.PeerAs = 0
 				peer.fsm.pConf.Update(&conf)
 				peer.fsm.lock.Unlock()

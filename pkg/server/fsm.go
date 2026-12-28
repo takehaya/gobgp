@@ -527,7 +527,10 @@ func (p *pConfAccess) ReadCopy() oc.Neighbor {
 	return conf
 }
 
-// store needs to be called under fsm.lock.Lock()
+// Update publishes conf to lock-free readers. Hold fsm.lock while updating
+// a live peer. Never mutate conf or its contents after publication.
+// ReadCopy clones the AFI/SAFI and capability slices. Other references
+// remain shared and must be copied before modifying their contents.
 func (p *pConfAccess) Update(conf *oc.Neighbor) {
 	p.conf.Store(conf)
 }

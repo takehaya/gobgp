@@ -3847,3 +3847,36 @@ func TestPrefixLimitKeepsStaleWithdrawal(t *testing.T) {
 		})
 	}
 }
+
+func TestPeerDownPreservesPublishedConfig(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t))
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Config.PeerAs = 0
+	conf.AfiSafis[0].MpGracefulRestart.State.EndOfRibReceived = true
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+
+	// Pause PeerDown between publishing the flap count and clearing EOR.
+	p.grMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		grDown(t, s, p)
+	}()
+	assert.Eventually(t, func() bool {
+		return p.fsm.pConf.ReadOnly().State.Flops > conf.State.Flops
+	}, 5*time.Second, time.Millisecond)
+	snapshot := p.fsm.pConf.ReadOnly()
+	p.grMu.Unlock()
+
+	// Readers may keep this pointer while the session finishes going down.
+	peerAS := snapshot.State.PeerAs
+	<-done
+	assert.Equal(t, uint32(65001), peerAS)
+	assert.Equal(t, uint32(65001), snapshot.State.PeerAs)
+	assert.True(t, snapshot.AfiSafis[0].MpGracefulRestart.State.EndOfRibReceived)
+	current := p.fsm.pConf.ReadOnly()
+	assert.Zero(t, current.State.PeerAs)
+	assert.False(t, current.AfiSafis[0].MpGracefulRestart.State.EndOfRibReceived)
+}

@@ -764,14 +764,15 @@ func TestFsmPeerConfigAccess(t *testing.T) {
 	assert.True(t, a.Equal(&b))
 	b.Config.NeighborAddress = netip.MustParseAddr("10.0.0.2")
 	assert.False(t, a.Equal(&b))
-	a.Config.NeighborAddress = netip.MustParseAddr("10.0.0.2")
-	assert.True(t, a.Equal(&b))
+	next := peer.fsm.pConf.ReadCopy()
+	next.Config.NeighborAddress = netip.MustParseAddr("10.0.0.2")
+	assert.True(t, next.Equal(&b))
 
-	a.AfiSafis[0].Config.Enabled = false
-	peer.fsm.pConf.Update(&a)
-	assert.False(t, a.Equal(&b))
+	next.AfiSafis[0].Config.Enabled = false
+	peer.fsm.pConf.Update(&next)
+	assert.False(t, next.Equal(&b))
 	b.AfiSafis[0].Config.Enabled = false
-	assert.True(t, a.Equal(&b))
+	assert.True(t, next.Equal(&b))
 }
 
 // TestRace_UpdatePrefixLimitConfig tests that updatePrefixLimitConfig is race-free
