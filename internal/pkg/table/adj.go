@@ -43,17 +43,57 @@ func NewAdjRib(logger *slog.Logger, rfList []bgp.Family) *AdjRib {
 	}
 }
 
+// copyForReplay keeps the ancestry bounded across repeated resets. Attribute
+// edits on a replacement must not change a previously published path.
+func (path *Path) copyForReplay() *Path {
+	updated := path.Clone(false)
+	updated.parent = path.parent
+	updated.info = path.info
+	updated.pathAttrs = slices.Clone(path.pathAttrs)
+	updated.dels = slices.Clone(path.dels)
+	return updated
+}
+
+// PathsForSoftReset replaces the cached candidates before replay. The RIB
+// assigns a local ID to the cached path, while peers and watchers may
+// still be reading its previous ID. Rejected paths are copied by SetRejected
+// if they become eligible for replay.
+func (adj *AdjRib) PathsForSoftReset(families []bgp.Family) []*Path {
+	paths := make([]*Path, 0, adj.Count(families))
+	adj.walkActive(families, func(d *destination) bool {
+		for i, p := range d.knownPathList {
+			if !p.IsRejected() {
+				p = p.copyForReplay()
+				d.knownPathList[i] = p
+			}
+			paths = append(paths, p)
+		}
+		return false
+	})
+	return paths
+}
+
+// RecordReplayID updates a fresh Adj-RIB-In candidate if import policy
+// or VRF conversion produced a separate path. A rejected import has no
+// installed ID, even when its withdrawal carries the previous one.
+func (path *Path) RecordReplayID(imported *Path) {
+	if path == imported || path.IsWithdraw {
+		return
+	}
+	if imported.IsWithdraw {
+		path.localID = 0
+		return
+	}
+	path.localID = imported.localID
+}
+
 // SetRejected replaces a cached path without retaining another layer of path
 // history. Attribute slices are copied so later changes cannot alter old views.
 func (adj *AdjRib) SetRejected(path *Path, rejected bool) (*Path, []*Path) {
 	if path.IsRejected() == rejected {
 		return path, nil
 	}
-	updated := path.Clone(false)
-	updated.parent = path.parent
-	updated.info = path.info
-	updated.pathAttrs = slices.Clone(path.pathAttrs)
-	updated.dels = slices.Clone(path.dels)
+	updated := path.copyForReplay()
 	updated.SetRejected(rejected)
 	withdrawals := adj.Update([]*Path{updated})
 	return updated, withdrawals

@@ -546,3 +546,139 @@ func TestDetectsLoopChecksLocalASAndGlobalAS(t *testing.T) {
 		})
 	}
 }
+
+// A watcher can still be reading its initial snapshot when policy rejects
+// a path and a subsequent soft reset brings it back with a different ID.
+func TestSoftResetInKeepsQueuedPathID(t *testing.T) {
+	t.Run("accept", func(t *testing.T) { checkQueuedPathID(t, false) })
+	t.Run("accept with local preference", func(t *testing.T) { checkQueuedPathID(t, true) })
+}
+
+func checkQueuedPathID(t *testing.T, modify bool) {
+	s, peer := newASPathTestPeer(t, 65000, 65001)
+	path := asPathTestPath(t, peer, "10.0.0.0/24", 7, 65001)
+	require.NoError(t, s.mgmtOperation(func() error {
+		paths := []*table.Path{path}
+		peer.adjRibIn.Update(paths)
+		s.propagateUpdate(peer, paths)
+		return nil
+	}, true))
+	id := path.LocalID()
+	require.NotZero(t, id)
+	w, err := s.watch(WatchBestPath(true))
+	require.NoError(t, err)
+	defer w.Stop()
+
+	reset := func(action table.RouteType, policies ...*oc.PolicyDefinition) {
+		t.Helper()
+		require.NoError(t, s.policy.SetPolicyAssignment(table.GLOBAL_RIB_NAME, table.POLICY_DIRECTION_IMPORT, policies, action))
+		require.NoError(t, s.ResetPeer(t.Context(), &api.ResetPeerRequest{
+			Address: peer.ID(), Soft: true, Direction: api.ResetPeerRequest_DIRECTION_IN,
+		}))
+	}
+	reset(table.ROUTE_TYPE_REJECT)
+	require.Nil(t, s.globalRib.GetDestination(path))
+	local := table.NewPath(path.GetFamily(), nil, bgp.PathNLRI{NLRI: path.GetNlri()}, false,
+		[]bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}, time.Now(), false)
+	s.globalRib.Update(local)
+	require.Equal(t, id, local.LocalID())
+	if modify {
+		def := oc.PolicyDefinition{
+			Name: "modify",
+			Statements: []oc.Statement{{
+				Name:    "prefer",
+				Actions: oc.Actions{RouteDisposition: oc.ROUTE_DISPOSITION_ACCEPT_ROUTE, BgpActions: oc.BgpActions{SetLocalPref: 200}},
+			}},
+		}
+		pol, err := table.NewPolicy(def)
+		require.NoError(t, err)
+		require.NoError(t, s.policy.AddPolicy(pol, false))
+		reset(table.ROUTE_TYPE_ACCEPT, &def)
+	} else {
+		reset(table.ROUTE_TYPE_ACCEPT)
+	}
+	installed := s.globalRib.GetDestination(path).GetAllKnownPathList()
+	require.Len(t, installed, 2)
+	require.NotEqual(t, installed[0].LocalID(), installed[1].LocalID())
+	cached := peer.adjRibIn.PathList([]bgp.Family{path.GetFamily()}, true)
+	require.Len(t, cached, 1)
+	for _, p := range installed {
+		if !p.IsLocal() {
+			assert.Equal(t, p.LocalID(), cached[0].LocalID())
+		}
+	}
+
+	for _, withdraw := range []bool{false, true} {
+		select {
+		case ev := <-w.Event():
+			paths := ev.(*watchEventBestPath).PathList
+			require.Len(t, paths, 1)
+			require.Equal(t, withdraw, paths[0].IsWithdraw)
+			require.Equal(t, id, paths[0].LocalID())
+		case <-time.After(10 * time.Second):
+			t.Fatal("missing best path event")
+		}
+	}
+}
+
+// Multiple paths in the Adj-RIB-In can have the same local ID, for
+// example when import policy rejected both or modified a copy of one.
+func TestSoftResetInFilteredAddPath(t *testing.T) {
+	t.Run("admit one", func(t *testing.T) {
+		checkFilteredAddPath(t, table.ROUTE_TYPE_REJECT, 0)
+	})
+	t.Run("modify one and reject the other", func(t *testing.T) {
+		checkFilteredAddPath(t, table.ROUTE_TYPE_ACCEPT, 200)
+	})
+	t.Run("admit and modify one", func(t *testing.T) {
+		checkFilteredAddPath(t, table.ROUTE_TYPE_REJECT, 200)
+	})
+}
+
+func checkFilteredAddPath(t *testing.T, initial table.RouteType, localPref uint32) {
+	s, peer := newASPathTestPeer(t, 65000, 65001)
+	family := bgp.RF_IPv4_UC
+	require.NoError(t, s.policy.SetPolicyAssignment(table.GLOBAL_RIB_NAME, table.POLICY_DIRECTION_IMPORT, nil, initial))
+	for _, id := range []uint32{1, 2} {
+		path := asPathTestPath(t, peer, "10.0.0.0/24", id, 65001)
+		require.NoError(t, path.SetMed(int64(id), true))
+		peer.adjRibIn.Update([]*table.Path{path})
+		s.propagateUpdate(peer, []*table.Path{path})
+	}
+	policy, err := table.NewPolicy(oc.PolicyDefinition{
+		Name: "accept-one",
+		Statements: []oc.Statement{{
+			Name:       "med-one",
+			Conditions: oc.Conditions{BgpConditions: oc.BgpConditions{MedEq: 1}},
+			Actions:    oc.Actions{RouteDisposition: oc.ROUTE_DISPOSITION_ACCEPT_ROUTE, BgpActions: oc.BgpActions{SetLocalPref: localPref}},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.policy.AddPolicy(policy, false))
+	require.NoError(t, s.policy.SetPolicyAssignment(table.GLOBAL_RIB_NAME, table.POLICY_DIRECTION_IMPORT,
+		[]*oc.PolicyDefinition{{Name: "accept-one"}}, table.ROUTE_TYPE_REJECT))
+	check := func(installedID uint32) {
+		t.Helper()
+		filtered := map[uint32]bool{}
+		require.NoError(t, s.ListPath(apiutil.ListPathRequest{
+			TableType: api.TableType_TABLE_TYPE_ADJ_IN, Name: peer.ID(), Family: family, EnableFiltered: true,
+		}, func(_ bgp.NLRI, paths []*apiutil.Path) {
+			for _, path := range paths {
+				if path.RemoteID == 1 && installedID != 0 {
+					assert.Equal(t, installedID, path.LocalID)
+				}
+				filtered[path.RemoteID] = path.Filtered
+			}
+		}))
+		require.Equal(t, map[uint32]bool{1: false, 2: true}, filtered)
+	}
+	// ListPath evaluates the current policy even before it is replayed.
+	check(0)
+	require.NoError(t, s.ResetPeer(t.Context(), &api.ResetPeerRequest{
+		Address: peer.ID(), Soft: true, Direction: api.ResetPeerRequest_DIRECTION_IN,
+	}))
+	installed := s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, []bgp.Family{family})
+	require.Len(t, installed, 1)
+	require.Equal(t, uint32(1), installed[0].RemoteID())
+	check(installed[0].LocalID())
+}

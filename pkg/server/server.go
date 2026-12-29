@@ -1703,6 +1703,10 @@ func (s *BgpServer) dropAdjRIBIn(peer *peer, families []bgp.Family) {
 }
 
 func (s *BgpServer) propagateUpdate(peer *peer, pathList []*table.Path) {
+	s.propagatePaths(peer, pathList, false)
+}
+
+func (s *BgpServer) propagatePaths(peer *peer, pathList []*table.Path, replay bool) {
 	rs := peer != nil && peer.isRouteServerClient()
 	vrf := false
 	var peerVrf string
@@ -1726,7 +1730,8 @@ func (s *BgpServer) propagateUpdate(peer *peer, pathList []*table.Path) {
 		policyID = peer.importPolicyID
 	}
 
-	for _, path := range pathList {
+	for _, received := range pathList {
+		path := received
 		if vrf {
 			vrfObj, ok := rib.GetVrf(peerVrf)
 			if !ok {
@@ -1776,7 +1781,11 @@ func (s *BgpServer) propagateUpdate(peer *peer, pathList []*table.Path) {
 				}
 			}
 
-			if dsts := rib.Update(path); len(dsts) > 0 {
+			dsts := rib.Update(path)
+			if replay {
+				received.RecordReplayID(path)
+			}
+			if len(dsts) > 0 {
 				s.uuidMap.update(path, dsts)
 
 				// Report the path to the post-policy watchers only when it is
@@ -3665,7 +3674,7 @@ func (s *BgpServer) softResetIn(addr string, family bgp.Family) error {
 		return err
 	}
 	for _, peer := range peers {
-		paths := peer.adjRibIn.PathList(familiesForSoftreset(peer, family), false)
+		paths := peer.adjRibIn.PathsForSoftReset(familiesForSoftreset(peer, family))
 		pathList := make([]*table.Path, 0, len(paths))
 		loopGlobals := peer.loopCheckGlobals(s.rrClusterIDs)
 		info := peer.peerInfo.Load()
@@ -3677,7 +3686,7 @@ func (s *BgpServer) softResetIn(addr string, family bgp.Family) error {
 				pathList = append(pathList, path)
 			}
 		}
-		s.propagateUpdate(peer, pathList)
+		s.propagatePaths(peer, pathList, true)
 	}
 	return err
 }
@@ -3856,17 +3865,27 @@ func (s *BgpServer) adjRibInForListPath(peer *peer, family bgp.Family, enableFil
 	return adjRib
 }
 
+// The Adj-RIB-In is per peer. Its paths are identified by the received
+// ID, even when import policy rejects a path or modifies a copy and the
+// cached path has no local ID. The Adj-RIB-Out uses the advertised ID.
+func adjRibFilterKey(path *table.Path, in bool) table.PathLocalKey {
+	key := path.GetLocalKey()
+	if in {
+		key.Id = path.RemoteID()
+	}
+	return key
+}
+
 func (s *BgpServer) policyAcceptedAdjRibInPaths(peer *peer, family bgp.Family, filtered map[table.PathLocalKey]table.FilteredType) []*table.Path {
 	pathList := peer.adjRibIn.PathList([]bgp.Family{family}, true)
 	toUpdate := make([]*table.Path, 0, len(pathList))
 	for _, path := range pathList {
-		pathLocalKey := path.GetLocalKey()
 		options := &table.PolicyOptions{
 			Validate: s.roaTable.Validate,
 		}
 		p := s.policy.ApplyPolicy(peer.importPolicyID, table.POLICY_DIRECTION_IMPORT, path, options)
 		if p == nil {
-			filtered[pathLocalKey] = table.PolicyFiltered
+			filtered[adjRibFilterKey(path, true)] = table.PolicyFiltered
 		} else {
 			toUpdate = append(toUpdate, p)
 		}
@@ -4011,12 +4030,13 @@ func (s *BgpServer) ListPath(r apiutil.ListPathRequest, fn func(prefix bgp.NLRI,
 						p.Best = true
 					}
 				}
-				if r.EnableFiltered && filtered[path.GetLocalKey()]&table.PolicyFiltered > 0 {
+				flags := filtered[adjRibFilterKey(path, in)]
+				if r.EnableFiltered && flags&table.PolicyFiltered > 0 {
 					p.Filtered = true
 				}
 				// we always want to know that some paths are filtered out
 				// by send-max attribute
-				if filtered[path.GetLocalKey()]&table.SendMaxFiltered > 0 {
+				if flags&table.SendMaxFiltered > 0 {
 					p.SendMaxFiltered = true
 				}
 				paths[i] = p
