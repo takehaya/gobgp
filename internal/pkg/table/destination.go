@@ -589,7 +589,9 @@ func (u *Update) GetMultiBestPathDiff(id string) (update []*Path, withdraw []*Pa
 	for _, n := range newM {
 		match := -1
 		for idx, o := range oldM {
-			if n.EqualBySourceAndPathID(o) {
+			// NoImplicitWithdraw paths can share both the source and
+			// the received ID. Match the installed ID as well.
+			if !matchedOld[idx] && n.localID == o.localID && n.EqualBySourceAndPathID(o) {
 				match = idx
 				break
 			}
@@ -678,7 +680,7 @@ func (u *Update) GetChanges(id string, as uint32, peerDown, useMultiplePaths boo
 	best, old := func(id string) (*Path, *Path) {
 		old := getBestPath(id, as, u.OldKnownPathList)
 		best := getBestPath(id, as, u.KnownPathList)
-		if best != nil && best.Equal(old) {
+		if best != nil && old != nil && best.localID == old.localID && best.Equal(old) {
 			// RFC4684 3.2. Intra-AS VPN Route Distribution
 			// When processing RT membership NLRIs received from internal iBGP
 			// peers, it is necessary to consider all available iBGP paths for a
@@ -723,7 +725,7 @@ func (u *Update) GetChanges(id string, as uint32, peerDown, useMultiplePaths boo
 				return true
 			}
 			for idx, l := range lhs {
-				if !l.Equal(rhs[idx]) {
+				if l.localID != rhs[idx].localID || !l.Equal(rhs[idx]) {
 					return true
 				}
 			}

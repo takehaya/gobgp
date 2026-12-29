@@ -1195,3 +1195,30 @@ func TestUpdatePeerView(t *testing.T) {
 	assert.Equal(t, []*Path{p1b}, known)
 	assert.Empty(t, gone)
 }
+
+// Two local paths may have equal preference, source and received ID.
+// The multipath watcher must see a withdrawal for the ID that left.
+func TestMultiBestPathDiffWithdrawsInstalledID(t *testing.T) {
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+	require.NoError(t, err)
+	d := newDestination(nlri, 64)
+	for range 2 {
+		p := NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{NLRI: nlri}, false,
+			[]bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}, time.Now(), true)
+		d.Calculate(logger, p, oc.RouteSelectionOptionsConfig{})
+	}
+	require.Len(t, d.GetMultiBestPath(GLOBAL_RIB_NAME), 2)
+	first := d.knownPathList[0]
+	u, removed := d.Calculate(logger, first.Clone(true), oc.RouteSelectionOptionsConfig{})
+	require.Same(t, first, removed)
+	updates, withdrawals := u.GetMultiBestPathDiff(GLOBAL_RIB_NAME)
+	require.Empty(t, updates)
+	require.Len(t, withdrawals, 1)
+	require.Equal(t, first.LocalID(), withdrawals[0].LocalID())
+
+	// The single-best watcher also needs the new ID. Otherwise it
+	// will later receive a withdrawal for a path it never saw.
+	best, old, _ := u.GetChanges(GLOBAL_RIB_NAME, 0, false, false)
+	require.Same(t, first, old)
+	require.Same(t, d.knownPathList[0], best)
+}
