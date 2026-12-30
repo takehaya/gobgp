@@ -742,8 +742,47 @@ func Test_MUPNLRILongerThanRoute(t *testing.T) {
 			long := append([]byte{}, buf...)
 			long[3] += 5
 			long = append(long, 0, 0, 0, 0, 0)
-			_, err = NLRIFromSlice(tt.rf, long)
+			n, consumed, err := NLRIFromSliceWithLen(tt.rf, long)
+			if tt.n.RouteType == MUP_ROUTE_TYPE_INTERWORK_SEGMENT_DISCOVERY {
+				require.NoError(t, err)
+				assert.Equal(t, len(long), consumed)
+				b, err = n.Serialize()
+				require.NoError(t, err)
+				assert.Equal(t, buf, b)
+				return
+			}
 			assert.Error(t, err)
 		})
 	}
+}
+
+func TestMUPISDNormalizePrefix(t *testing.T) {
+	rd := NewRouteDistinguisherTwoOctetAS(65000, 100)
+	for _, prefix := range []string{"0.0.0.0/0", "10.0.128.0/17", "2001:db8::/65", "192.0.2.1/32"} {
+		n := NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix(prefix))
+		wire, err := n.Serialize()
+		require.NoError(t, err)
+		family := NewFamily(n.Afi, SAFI_MUP)
+		padded := append([]byte{}, wire...)
+		if prefix == "10.0.128.0/17" {
+			padded[len(padded)-1] |= 0x7f // host bits in the last prefix octet
+		}
+		padded[3]++
+		got, err := NLRIFromSlice(family, append(padded, 0xff))
+		require.NoError(t, err, prefix)
+		assert.Equal(t, n, got)
+		assert.Equal(t, n.String(), got.String())
+		assert.Equal(t, len(wire), got.Len())
+		again, err := got.Serialize()
+		require.NoError(t, err)
+		assert.Equal(t, wire, again)
+	}
+}
+
+func TestMUPISDShortPrefix(t *testing.T) {
+	// The declared route only contains two of the three prefix octets.
+	// A byte from the next NLRI cannot complete it.
+	wire := []byte{1, 0, 1, 11, 0, 0, 0xfd, 0xe8, 0, 0, 0, 100, 24, 192, 0, 1}
+	_, err := NLRIFromSlice(RF_MUP_IPv4, wire)
+	require.Error(t, err)
 }

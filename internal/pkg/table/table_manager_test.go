@@ -2956,3 +2956,60 @@ func TestGetPathListByDestination(t *testing.T) {
 	lists = tm.GetPathListByDestination(peer1.Address.String(), 0, families)
 	assert.Equal(t, [][]*Path{{a2}}, lists)
 }
+
+// GoBGP v3.7.0 sent all four address octets for a /24. The following
+// route starts after the full address, even when re-encoding uses three.
+func TestMUPISDUpdateAndWithdrawal(t *testing.T) {
+	update := func(withdraw, padded bool) []byte {
+		t.Helper()
+		first := []byte{1, 0, 1, 12, 0, 0, 0xfd, 0xe8, 0, 0, 0, 100, 24, 192, 0, 2}
+		second := append([]byte{}, first...)
+		second[len(second)-1] = 3
+		if padded {
+			first[3]++
+			first = append(first, 0)
+		}
+		value := []byte{0, 1, bgp.SAFI_MUP}
+		typ := bgp.BGP_ATTR_TYPE_MP_UNREACH_NLRI
+		var attrs []bgp.PathAttributeInterface
+		if !withdraw {
+			typ = bgp.BGP_ATTR_TYPE_MP_REACH_NLRI
+			value = append(value, 4, 192, 0, 2, 1, 0) // next hop and reserved byte
+			attrs = append(attrs, bgp.NewPathAttributeOrigin(0), bgp.NewPathAttributeAsPath(nil))
+		}
+		value = append(append(value, first...), second...)
+		attrs = append(attrs, bgp.NewPathAttributeUnknown(bgp.BGP_ATTR_FLAG_OPTIONAL, typ, value))
+		wire, err := bgp.NewBGPUpdateMessage(nil, attrs, nil).Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+
+	families := []bgp.Family{bgp.RF_MUP_IPv4}
+	for _, padded := range []bool{true, false} {
+		manager := NewTableManager(logger, families, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+		peer := peerR1()
+		for _, withdraw := range []bool{false, true} {
+			msg, err := bgp.ParseBGPMessage(update(withdraw, padded != withdraw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := msg.Serialize()
+			assert.NoError(t, err)
+			assert.Equal(t, update(withdraw, false), wire)
+			paths := ProcessMessage(msg, peer, time.Now(), false)
+			assert.Len(t, paths, 2)
+			for _, path := range paths {
+				assert.Equal(t, withdraw, path.IsWithdraw)
+				assert.Len(t, manager.Update(path), 1)
+			}
+			installed := manager.GetPathList(GLOBAL_RIB_NAME, 0, families)
+			if withdraw {
+				assert.Empty(t, installed)
+			} else {
+				assert.Len(t, installed, 2)
+			}
+		}
+	}
+}
