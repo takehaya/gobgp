@@ -171,7 +171,7 @@ func TestLsAttributeEndXSIDValidation(t *testing.T) {
 		err  string
 	}{
 		{name: "omitted"},
-		{name: "no SIDs", endX: &api.LsSrv6EndXSID{}, err: "requires at least one SID"},
+		{name: "no SIDs", endX: &api.LsSrv6EndXSID{}},
 		{name: "invalid second SID", endX: &api.LsSrv6EndXSID{Sids: []string{"2001:db8::1", "192.0.2.1"}}, err: "must be an IPv6 address"},
 		{name: "empty SID", endX: &api.LsSrv6EndXSID{Sids: []string{""}}, err: "must be an IPv6 address"},
 		{name: "malformed SID", endX: &api.LsSrv6EndXSID{Sids: []string{"invalid"}}, err: `invalid SRv6 End.X SID "invalid"`},
@@ -192,7 +192,7 @@ func TestLsAttributeEndXSIDValidation(t *testing.T) {
 			require.Len(t, attrs, 1)
 			attr, ok := attrs[0].(*bgp.PathAttributeLs)
 			require.True(t, ok)
-			if test.endX == nil {
+			if test.endX == nil || len(test.endX.Sids) == 0 {
 				require.Empty(t, attr.TLVs)
 				return
 			}

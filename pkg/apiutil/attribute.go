@@ -1459,9 +1459,6 @@ func UnmarshalLsAttribute(a *api.LsAttribute) (*bgp.LsAttribute, error) {
 		}
 		var srv6EndXSID *bgp.LsSrv6EndXSID
 		if endX := a.Link.Srv6EndXSid; endX != nil {
-			if len(endX.Sids) == 0 {
-				return nil, fmt.Errorf("SRv6 End.X SID requires at least one SID")
-			}
 			sids := make([]netip.Addr, 0, len(endX.Sids))
 			for _, addr := range endX.Sids {
 				sid, err := lsParseAddr("SRv6 End.X SID", addr)
