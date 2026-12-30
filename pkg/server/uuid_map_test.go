@@ -140,6 +140,9 @@ func TestUUIDOfPathRejectedByImportPolicy(t *testing.T) {
 		},
 	}))
 	rejected := addForUUID(t, s, "", uuidTestPath(t, bgp.RF_IPv4_UC, 2))
+	require.False(t, s.HasLocalPath(old))
+	require.False(t, s.HasLocalPath(rejected))
+	require.Nil(t, s.LocalPathAttributes(rejected))
 
 	require.Empty(t, medsOf(t, s, bgp.RF_IPv4_UC))
 	require.Empty(t, s.uuidMap.paths)
@@ -192,4 +195,15 @@ func TestUUIDAfterEVPNMacMove(t *testing.T) {
 	s.propagateUpdate(source, []*table.Path{addPathEVPNMacPath(t, source.peerInfo.Load(), 2, 2, 1)})
 	require.Empty(t, s.uuidMap.paths)
 	require.Error(t, deleteByUUID(s, id))
+}
+
+func TestHasLocalPath(t *testing.T) {
+	s := startContextServer(t)
+	first := addForUUID(t, s, "", uuidTestPath(t, bgp.RF_IPv4_UC, 1))
+	require.True(t, s.HasLocalPath(first))
+	next := addForUUID(t, s, "", uuidTestPath(t, bgp.RF_IPv4_UC, 2))
+	require.False(t, s.HasLocalPath(first))
+	require.NotEmpty(t, s.LocalPathAttributes(next))
+	require.NoError(t, deleteByUUID(s, next))
+	require.False(t, s.HasLocalPath(next))
 }

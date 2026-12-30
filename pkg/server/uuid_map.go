@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
+	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 )
 
 // uuidMap finds the path in the global table by the UUID that AddPath gave
@@ -69,4 +70,19 @@ func (m *uuidMap) update(path *table.Path, updates []*table.Update) {
 		m.paths[*id] = path
 		m.mu.Unlock()
 	}
+}
+
+// HasLocalPath reports whether the path installed with this UUID still
+// exists, even if a peer's path is best. The result is a snapshot.
+func (s *BgpServer) HasLocalPath(id uuid.UUID) bool {
+	return s.uuidMap.get(id) != nil
+}
+
+// LocalPathAttributes returns the read-only attributes after import policy,
+// or nil if the UUID has been rejected, withdrawn or superseded.
+func (s *BgpServer) LocalPathAttributes(id uuid.UUID) []bgp.PathAttributeInterface {
+	if p := s.uuidMap.get(id); p != nil {
+		return p.GetFullPathAttrs()
+	}
+	return nil
 }
