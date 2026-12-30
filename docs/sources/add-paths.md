@@ -19,6 +19,13 @@ Assumed that you finished [Getting Started](getting-started.md).
 
 ## Configuration
 
+> **Known limitation for VRF neighbors.** Keep `send-max = 0` when a VRF
+> can import the same prefix from multiple route distinguishers (RDs).
+> GoBGP assigns path IDs and applies the path limit separately for each RD.
+> After export drops the RD, two paths can share a prefix and path ID.
+> Withdrawing one can then withdraw the other, and the advertised prefix
+> can exceed `send-max`. You can still enable `receive`.
+
 In order to advertise multiple paths to the specific neighbors, you need to
 configure `[neighbors.add-paths.config]` section for each neighbor.
 In the following example, `send-max = 8` means GoBGP will advertise up to 8
