@@ -243,3 +243,63 @@ func TestEVPNMacWithdrawNonBest(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreEVPNMacSequence(t *testing.T) {
+	s := startEVPNTestServer(t)
+	p := newEVPNTestPeer(t, s, "10.1.142.66")
+	local := newEVPNMacPath(t, nil, 1, evpnESI1, 5, false)
+	s.propagateUpdate(p, []*table.Path{newEVPNMacPath(t, p.peerInfo.Load(), 2, evpnESI1, 6, false)})
+	r, err := s.RestoreEVPNMacPath(toPathApiUtil(local))
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	mac, err := net.ParseMAC(evpnMac)
+	require.NoError(t, err)
+	for _, p := range s.globalRib.GetPathListWithMac(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, local.GetRouteTargets()[0], mac) {
+		if p.IsLocal() {
+			require.Equal(t, uint32(7), getMacMobilityExtendedCommunity(0, mac, []*table.Path{p}).Sequence)
+			return
+		}
+	}
+	t.Fatal("no local route")
+}
+
+func TestRestoreEVPNMacImportPolicy(t *testing.T) {
+	s := startEVPNTestServer(t)
+	p := newEVPNTestPeer(t, s, "10.1.142.66")
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 2, true)
+	peerRoute := func(withdraw bool) *table.Path {
+		return newEVPNMacRoutePath(t, p.peerInfo.Load(), 2, evpnESI2, evpnMac, netip.Addr{},
+			[]bgp.ExtendedCommunityInterface{rt, bgp.NewMacMobilityExtended(7, false)}, withdraw)
+	}
+	s.propagateUpdate(p, []*table.Path{peerRoute(false)})
+	local := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 5, false))
+	a := &api.PolicyAssignment{
+		Name: table.GLOBAL_RIB_NAME, Direction: api.PolicyDirection_POLICY_DIRECTION_IMPORT,
+		DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+	}
+	ctx := context.Background()
+	require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: a}))
+	r, err := s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.Nil(t, r, "rejected by policy")
+
+	pol := &api.Policy{Name: "additional-target", Statements: []*api.Statement{{
+		Name: "add-target",
+		Actions: &api.Actions{
+			RouteAction:  api.RouteAction_ROUTE_ACTION_ACCEPT,
+			ExtCommunity: &api.CommunityAction{Type: api.CommunityAction_TYPE_ADD, Communities: []string{"rt:65000:2"}},
+		},
+	}}}
+	require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: pol}))
+	a.Policies = []*api.Policy{{Name: pol.Name}}
+	require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: a}))
+	r, err = s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.Nil(t, r, "competing path on the additional target")
+
+	s.propagateUpdate(p, []*table.Path{peerRoute(true)})
+	r, err = s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	require.True(t, s.uuidMap.get(r.UUID).HasRouteTarget(rt))
+}

@@ -1703,10 +1703,12 @@ func (s *BgpServer) dropAdjRIBIn(peer *peer, families []bgp.Family) {
 }
 
 func (s *BgpServer) propagateUpdate(peer *peer, pathList []*table.Path) {
-	s.propagatePaths(peer, pathList, false)
+	s.propagatePaths(peer, pathList, false, nil)
 }
 
-func (s *BgpServer) propagatePaths(peer *peer, pathList []*table.Path, replay bool) {
+// A conditional local advertisement checks the path that import policy
+// would install. A false result leaves the table and its watchers alone.
+func (s *BgpServer) propagatePaths(peer *peer, pathList []*table.Path, replay bool, accept func(*table.Path) bool) {
 	rs := peer != nil && peer.isRouteServerClient()
 	vrf := false
 	var peerVrf string
@@ -1762,6 +1764,10 @@ func (s *BgpServer) propagatePaths(peer *peer, pathList []*table.Path, replay bo
 				path = p
 			} else {
 				path = path.Clone(true)
+			}
+
+			if accept != nil && !accept(path) {
+				return
 			}
 
 			if !rs {
@@ -3237,18 +3243,22 @@ func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
 }
 
 func (s *BgpServer) addPathList(vrfId string, pathList []*table.Path) error {
-	err := s.fixupApiPath(vrfId, pathList)
-	if err == nil {
-		if s.zclient != nil {
-			s.zclient.cacheLock.Lock()
-			for _, path := range pathList {
-				s.zclient.nexthopCache[nexthopVrfID(path)].applyToNewPathList([]*table.Path{path})
-			}
-			s.zclient.cacheLock.Unlock()
-		}
-		s.propagateUpdate(nil, pathList)
+	if err := s.fixupApiPath(vrfId, pathList); err != nil {
+		return err
 	}
-	return err
+	s.installLocalPaths(pathList, nil)
+	return nil
+}
+
+func (s *BgpServer) installLocalPaths(pathList []*table.Path, accept func(*table.Path) bool) {
+	if s.zclient != nil {
+		s.zclient.cacheLock.Lock()
+		for _, path := range pathList {
+			s.zclient.nexthopCache[nexthopVrfID(path)].applyToNewPathList([]*table.Path{path})
+		}
+		s.zclient.cacheLock.Unlock()
+	}
+	s.propagatePaths(nil, pathList, false, accept)
 }
 
 func (s *BgpServer) addPathStream(ctx context.Context, vrfId string, pathList []*table.Path) error {
@@ -3691,7 +3701,7 @@ func (s *BgpServer) softResetIn(addr string, family bgp.Family) error {
 				pathList = append(pathList, path)
 			}
 		}
-		s.propagatePaths(peer, pathList, true)
+		s.propagatePaths(peer, pathList, true, nil)
 	}
 	return err
 }
@@ -4126,25 +4136,77 @@ func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*apiutil.AddPathRespons
 		if !ok {
 			return fmt.Errorf("address family: %s not supported", bgp.RF_EVPN)
 		}
+		var known []*table.Path
 		for _, rt := range targets {
-			for _, installed := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false) {
-				if blocksMACRestore(mac, installed) {
-					return nil
-				}
+			known = append(known, tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false)...)
+		}
+		for _, installed := range known {
+			if blocksMACRestore(mac, installed) {
+				return nil
 			}
 		}
+		if _, err := path.GetOrigin(); err != nil {
+			return err
+		}
+		raiseRestoreSequence(path, mac, known)
 		id, err := uuid.NewRandom()
 		if err != nil {
 			return err
 		}
 		path.SetUUID(id)
-		if err := s.addPathList("", []*table.Path{path}); err != nil {
-			return err
+		s.installLocalPaths([]*table.Path{path}, func(effective *table.Path) bool {
+			return allowImportedMACRestore(tbl, mac, path, effective)
+		})
+		if s.uuidMap.get(id) != nil {
+			added = &apiutil.AddPathResponse{UUID: id}
 		}
-		added = &apiutil.AddPathResponse{UUID: id}
 		return nil
 	}, true)
 	return added, err
+}
+
+// Global import policy can reject the local proposal or add a target.
+// The configured targets were checked before the policy ran.
+func allowImportedMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, proposed, effective *table.Path) bool {
+	if effective.IsWithdraw {
+		return false
+	}
+	targets := effective.GetRouteTargets()
+	for _, rt := range targets {
+		if proposed.HasRouteTarget(rt) {
+			continue
+		}
+		for _, installed := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false) {
+			if blocksMACRestore(mac, installed) {
+				return false
+			}
+		}
+	}
+	return len(targets) != 0
+}
+
+// The producer may still carry a sequence from an earlier takeover. A
+// same-segment peer can advance it while the local path is suppressed.
+// Keep the ordinary AddPath minimum and any higher local sequence.
+func raiseRestoreSequence(path *table.Path, mac *bgp.EVPNMacIPAdvertisementRoute, known []*table.Path) {
+	if path.IsStickyMac() {
+		return
+	}
+	minimum := getMacMobilityExtendedCommunity(mac.ETag, mac.MacAddress, known)
+	if minimum == nil {
+		return
+	}
+	exts := slices.Clone(path.GetExtCommunities())
+	for i, ec := range exts {
+		if current, ok := ec.(*bgp.MacMobilityExtended); ok {
+			if current.Sequence < minimum.Sequence {
+				exts[i] = minimum
+				path.SetExtCommunities(exts, true)
+			}
+			return
+		}
+	}
+	path.SetExtCommunities([]bgp.ExtendedCommunityInterface{minimum}, false)
 }
 
 func blocksMACRestore(want *bgp.EVPNMacIPAdvertisementRoute, path *table.Path) bool {
