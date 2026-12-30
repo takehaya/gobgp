@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -391,7 +392,8 @@ func (m *mrtWriter) loop(ctx context.Context) error {
 func mrtFileOpen(logger *slog.Logger, filename string, rInterval uint64) (*os.File, error) {
 	realname := filename
 	if rInterval != 0 {
-		realname = time.Now().Format(filename)
+		dir, layout := filepath.Split(filename)
+		realname = dir + time.Now().Format(layout)
 	}
 	debuglog.Log(logger, "Setting new MRT destination file",
 		slog.String("Topic", "mrt"),
