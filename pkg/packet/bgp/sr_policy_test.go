@@ -158,7 +158,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 			input: &TunnelEncapSubTLVSRSegmentList{
 				TunnelEncapSubTLV: TunnelEncapSubTLV{
 					Type:   ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST,
-					Length: 6, // Weight (6 bytes) + Length of each segment + 2
+					Length: 1,
 				},
 			},
 			fail: false,
@@ -168,7 +168,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 			input: &TunnelEncapSubTLVSRSegmentList{
 				TunnelEncapSubTLV: TunnelEncapSubTLV{
 					Type:   ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST,
-					Length: 6, // Weight (6 bytes) + Length of each segment + 2
+					Length: 9,
 				},
 				Weight: &SegmentListWeight{
 					TunnelEncapSubTLV: TunnelEncapSubTLV{
@@ -186,7 +186,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 			input: &TunnelEncapSubTLVSRSegmentList{
 				TunnelEncapSubTLV: TunnelEncapSubTLV{
 					Type:   ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST,
-					Length: 6, // Weight (6 bytes) + Length of each segment + 2
+					Length: 17,
 				},
 				Weight: &SegmentListWeight{
 					TunnelEncapSubTLV: TunnelEncapSubTLV{
@@ -214,7 +214,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 			input: &TunnelEncapSubTLVSRSegmentList{
 				TunnelEncapSubTLV: TunnelEncapSubTLV{
 					Type:   ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST,
-					Length: 6, // Weight (6 bytes) + Length of each segment + 2
+					Length: 25,
 				},
 				Weight: &SegmentListWeight{
 					TunnelEncapSubTLV: TunnelEncapSubTLV{
@@ -250,7 +250,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 			input: &TunnelEncapSubTLVSRSegmentList{
 				TunnelEncapSubTLV: TunnelEncapSubTLV{
 					Type:   ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST,
-					Length: 6, // Weight (6 bytes) + Length of each segment + 2
+					Length: 49,
 				},
 				Weight: &SegmentListWeight{
 					TunnelEncapSubTLV: TunnelEncapSubTLV{
@@ -262,12 +262,12 @@ func TestSegmentListRoundTrip(t *testing.T) {
 				},
 				Segments: []TunnelEncapSubTLVInterface{
 					&SegmentTypeB{
-						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 6},
+						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 18},
 						Flags:             0,
 						SID:               net.ParseIP("2001:1::1").To16(),
 					},
 					&SegmentTypeB{
-						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 6},
+						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 18},
 						Flags:             0,
 						SID:               net.ParseIP("2001:1::2").To16(),
 					},
@@ -280,7 +280,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 			input: &TunnelEncapSubTLVSRSegmentList{
 				TunnelEncapSubTLV: TunnelEncapSubTLV{
 					Type:   ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST,
-					Length: 6, // Weight (6 bytes) + Length of each segment + 2
+					Length: 57,
 				},
 				Weight: &SegmentListWeight{
 					TunnelEncapSubTLV: TunnelEncapSubTLV{
@@ -292,7 +292,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 				},
 				Segments: []TunnelEncapSubTLVInterface{
 					&SegmentTypeB{
-						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 6},
+						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 26},
 						Flags:             0,
 						SID:               net.ParseIP("2001:1::1").To16(),
 						SRv6EBS: &SRv6EndpointBehaviorStructure{
@@ -304,7 +304,7 @@ func TestSegmentListRoundTrip(t *testing.T) {
 						},
 					},
 					&SegmentTypeB{
-						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 6},
+						TunnelEncapSubTLV: TunnelEncapSubTLV{Type: EncapSubTLVType(TypeB), Length: 18},
 						Flags:             0,
 						SID:               net.ParseIP("2001:1::2").To16(),
 					},

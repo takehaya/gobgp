@@ -204,7 +204,7 @@ func UnmarshalAttribute(attr *api.Attribute) (bgp.PathAttributeInterface, error)
 					s := &bgp.TunnelEncapSubTLVSRSegmentList{
 						TunnelEncapSubTLV: bgp.TunnelEncapSubTLV{
 							Type:   bgp.ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST,
-							Length: uint16(6), // Weight (6 bytes) + length of segment (added later, after all segments are discovered)
+							Length: 9, // Reserved byte and the eight-byte Weight sub-TLV.
 						},
 						Weight: &bgp.SegmentListWeight{
 							TunnelEncapSubTLV: bgp.TunnelEncapSubTLV{
@@ -224,7 +224,7 @@ func UnmarshalAttribute(attr *api.Attribute) (bgp.PathAttributeInterface, error)
 					}
 					// Get total length of Segment List Sub TLV
 					for _, seg := range s.Segments {
-						s.Length += uint16(seg.Len() + 2) // Adding 1 byte of type and 1 byte of length for each Segment object
+						s.Length += uint16(seg.Len())
 					}
 					subTlv = s
 				case *api.TunnelEncapTLV_TLV_Unknown:
@@ -3915,6 +3915,7 @@ func UnmarshalSRSegments(s []*api.TunnelEncapSubTLVSRSegmentList_Segment) ([]bgp
 				seg.Flags += 0x10
 			}
 			if v.B.EndpointBehaviorStructure != nil {
+				seg.Length += 8
 				ebs := v.B.GetEndpointBehaviorStructure()
 				seg.SRv6EBS = &bgp.SRv6EndpointBehaviorStructure{
 					Behavior: bgp.SRBehavior(ebs.Behavior),
