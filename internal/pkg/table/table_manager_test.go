@@ -2868,7 +2868,7 @@ func TestProcessMessageExternalPeerOriginValidationStateDiscarded(t *testing.T) 
 // sticky flag and is not subject to MAC moves. A route for the same MAC from
 // another Ethernet segment with a higher sequence number withdraws a local
 // route without the flag, but not a local route with it.
-func TestHandleMacMobilityKeepsStickyLocalPath(t *testing.T) {
+func TestHandleMacMobility(t *testing.T) {
 	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
 	mac := "00:11:22:33:44:55"
 	newMacPath := func(source *PeerInfo, rdAdmin uint16, esiByte byte, seq uint32, sticky bool) *Path {
@@ -2887,12 +2887,16 @@ func TestHandleMacMobilityKeepsStickyLocalPath(t *testing.T) {
 	remote := &PeerInfo{AS: 65000, LocalAS: 65000, ID: netip.MustParseAddr("10.0.0.2"), Address: netip.MustParseAddr("10.0.0.2")}
 
 	for _, tc := range []struct {
-		name         string
-		localSticky  bool
-		remoteSticky bool
-		withdrawn    bool
+		name          string
+		sameValue     bool
+		differentType bool
+		localSticky   bool
+		remoteSticky  bool
+		withdrawn     bool
 	}{
 		{name: "local", withdrawn: true},
+		{name: "same ESI", sameValue: true},
+		{name: "same value, different type", sameValue: true, differentType: true, withdrawn: true},
 		{name: "sticky local", localSticky: true},
 		{name: "sticky local, sticky remote", localSticky: true, remoteSticky: true},
 	} {
@@ -2901,7 +2905,14 @@ func TestHandleMacMobilityKeepsStickyLocalPath(t *testing.T) {
 			local := newMacPath(nil, 1, 1, 0, tc.localSticky)
 			manager.Update(local)
 
-			moved := newMacPath(remote, 2, 2, 1, tc.remoteSticky)
+			value := byte(2)
+			if tc.sameValue {
+				value = 1
+			}
+			moved := newMacPath(remote, 2, value, 5, tc.remoteSticky)
+			if tc.differentType {
+				moved.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).ESI.Type = bgp.ESI_MAC
+			}
 			withdrawals := manager.handleMacMobility(moved)
 			manager.Update(moved)
 

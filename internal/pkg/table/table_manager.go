@@ -420,7 +420,7 @@ func (manager *TableManager) handleMacMobility(path *Path) []*Path {
 			continue
 		}
 		e2, et2, m2, s2, i2 := f(path2)
-		if et1 == et2 && bytes.Equal(m1, m2) && !bytes.Equal(e1.Value, e2.Value) {
+		if et1 == et2 && bytes.Equal(m1, m2) && (e1.Type != e2.Type || !bytes.Equal(e1.Value, e2.Value)) {
 			if s1 > s2 || s1 == s2 && i1.Compare(i2) < 0 {
 				pathList = append(pathList, path2.Clone(true))
 			}
