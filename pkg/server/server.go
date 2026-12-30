@@ -1811,6 +1811,11 @@ func (s *BgpServer) propagatePaths(peer *peer, pathList []*table.Path, replay bo
 				s.propagateUpdateToNeighbors(rib, peer, path, dsts[:1], true)
 				for _, u := range dsts[1:] {
 					if w := u.GetWithdrawnPath(); len(w) > 0 {
+						// A non-best local path can disappear without any
+						// change to the best path of this destination.
+						if !rs && s.isWatched(watchEventTypeEVPNMacWithdraw) {
+							s.notifyWatcher(watchEventTypeEVPNMacWithdraw, &watchEventUpdate{PathList: w, Timestamp: time.Now()})
+						}
 						s.propagateUpdateToNeighbors(rib, peer, w[0], []*table.Update{u}, true)
 					}
 				}
@@ -6202,13 +6207,14 @@ func (s *BgpServer) Log() *slog.Logger {
 type watchEventType string
 
 const (
-	watchEventTypeBestPath      watchEventType = "bestpath"
-	watchEventTypePreUpdate     watchEventType = "preupdate"
-	watchEventTypePostUpdate    watchEventType = "postupdate"
-	watchEventTypeAdjInWithdraw watchEventType = "adjinwithdraw"
-	watchEventTypePeerState     watchEventType = "peerstate"
-	watchEventTypeRecvMsg       watchEventType = "receivedmessage"
-	watchEventTypeEor           watchEventType = "eor"
+	watchEventTypeBestPath        watchEventType = "bestpath"
+	watchEventTypePreUpdate       watchEventType = "preupdate"
+	watchEventTypePostUpdate      watchEventType = "postupdate"
+	watchEventTypeAdjInWithdraw   watchEventType = "adjinwithdraw"
+	watchEventTypeEVPNMacWithdraw watchEventType = "evpnmacwithdraw"
+	watchEventTypePeerState       watchEventType = "peerstate"
+	watchEventTypeRecvMsg         watchEventType = "receivedmessage"
+	watchEventTypeEor             watchEventType = "eor"
 )
 
 type watchEvent any
@@ -6309,6 +6315,7 @@ type watchOptions struct {
 	postUpdate       bool
 	postUpdateFilter func(w watchEvent) bool
 	adjInWithdraw    bool
+	evpnMacWithdraw  bool
 
 	peerState      bool
 	initBest       bool
@@ -6367,6 +6374,12 @@ func WatchAdjInWithdraw() WatchOption {
 	return func(o *watchOptions) {
 		o.adjInWithdraw = true
 	}
+}
+
+// WatchEVPNMacWithdraw delivers the local paths removed by MAC mobility
+// through OnPathUpdate, including paths that were not best.
+func WatchEVPNMacWithdraw() WatchOption {
+	return func(o *watchOptions) { o.evpnMacWithdraw = true }
 }
 
 func WatchPostUpdate(current bool, peerAddress string, peerGroup string) WatchOption {
@@ -6694,6 +6707,9 @@ func (s *BgpServer) watch(opts ...WatchOption) (*watcher, error) {
 		}
 		if w.opts.postUpdate {
 			register(watchEventTypePostUpdate, w)
+		}
+		if w.opts.evpnMacWithdraw {
+			register(watchEventTypeEVPNMacWithdraw, w)
 		}
 		if w.opts.adjInWithdraw {
 			register(watchEventTypeAdjInWithdraw, w)

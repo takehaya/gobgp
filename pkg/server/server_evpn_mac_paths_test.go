@@ -190,3 +190,56 @@ func TestRestoreEVPNMacPath(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, r, "already present")
 }
+
+// A peer with the same RD may already own best when mobility removes
+// the local path. The local producer still needs the precise withdrawal.
+func TestEVPNMacWithdrawNonBest(t *testing.T) {
+	s := startEVPNTestServer(t)
+	p1 := newEVPNTestPeer(t, s, "10.1.142.66")
+	p2 := newEVPNTestPeer(t, s, "10.1.142.67")
+	local := newEVPNMacPath(t, nil, 1, evpnESI1, 5, false)
+	other := newEVPNMacPath(t, p1.peerInfo.Load(), 1, evpnESI1, 6, false)
+	other = table.NewPath(bgp.RF_EVPN, other.GetSource(), bgp.PathNLRI{NLRI: other.GetNlri()}, false, append(other.GetPathAttrs(), bgp.NewPathAttributeLocalPref(200)), time.Now(), false)
+	s.propagateUpdate(nil, []*table.Path{local})
+	s.propagateUpdate(p1, []*table.Path{other})
+	best := s.globalRib.GetBestPathList(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN})
+	require.Len(t, best, 1)
+	require.False(t, best[0].IsLocal())
+	mac, err := net.ParseMAC(evpnMac)
+	require.NoError(t, err)
+	paths := func() []*table.Path {
+		return s.globalRib.GetPathListWithMac(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, local.GetRouteTargets()[0], mac)
+	}
+	require.Len(t, paths(), 2)
+	events := make(chan *apiutil.Path, 8)
+	record := func(paths []*apiutil.Path, _ time.Time) {
+		for _, p := range paths {
+			events <- p
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, s.WatchEvent(ctx, WatchEventMessageCallbacks{OnPathUpdate: record, OnBestPath: record}, WatchBestPath(false), WatchEVPNMacWithdraw()))
+	s.propagateUpdate(p2, []*table.Path{newEVPNMacPath(t, p2.peerInfo.Load(), 2, evpnESI2, 7, false), newEVPNMacPath(t, p2.peerInfo.Load(), 2, evpnESI2, 7, true)})
+	require.Len(t, paths(), 1)
+	require.False(t, paths()[0].IsLocal())
+	// The trigger's withdrawal follows the local withdrawal in this stream.
+	var sawLocal bool
+	for {
+		select {
+		case p := <-events:
+			if !p.Withdrawal {
+				continue
+			}
+			if p.PeerAddress == p2.peerInfo.Load().Address {
+				require.True(t, sawLocal, "lost the local withdrawal while the same-RD peer stayed best")
+				return
+			}
+			if !p.PeerAddress.IsValid() && p.Nlri.String() == local.GetNlri().String() {
+				sawLocal = true
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing trigger withdrawal")
+		}
+	}
+}
