@@ -1038,11 +1038,17 @@ func (t *Table) GetKnownPathListWithMac(id string, as uint32, rt bgp.ExtendedCom
 		}
 		if onlyBest {
 			path := dst.GetBestPath(id, as)
-			if path != nil {
+			if path != nil && path.HasRouteTarget(rt) {
 				paths = append(paths, path)
 			}
 		} else {
-			paths = append(paths, dst.GetKnownPathList(id, as)...)
+			// The index identifies destinations. Siblings of a matching
+			// path may advertise the same MAC in a different MAC-VRF.
+			for _, path := range dst.GetKnownPathList(id, as) {
+				if path.HasRouteTarget(rt) {
+					paths = append(paths, path)
+				}
+			}
 		}
 		shard.mu.RUnlock()
 	}

@@ -437,6 +437,26 @@ func macIndexTestWithdrawal(path *Path) *Path {
 	return NewPath(path.GetFamily(), path.GetSource(), bgp.PathNLRI{NLRI: path.GetNlri(), ID: path.remoteID}, true, nil, time.Time{}, false)
 }
 
+func TestMACMobilityIgnoresSiblingInAnotherVRF(t *testing.T) {
+	manager := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+	a := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, 1, true)
+	b := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, 2, true)
+	local := macIndexTestPath(t, nil, 1, 0, a)
+	manager.Update(local)
+	peer := &PeerInfo{Address: netip.MustParseAddr("192.0.2.2")}
+	remote := macIndexTestPath(t, peer, 1, 0, b, bgp.NewMacMobilityExtended(5, false))
+	remote.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).ESI.Value = []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	// Both paths share a destination. The peer's higher sequence applies only to b.
+	manager.Update(remote)
+	hw, err := net.ParseMAC(macIndexTestAddress)
+	require.NoError(t, err)
+	lookup := func(rt bgp.ExtendedCommunityInterface) []*Path {
+		return manager.GetPathListWithMac(GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, rt, hw)
+	}
+	require.Equal(t, []*Path{local}, lookup(a))
+	require.Equal(t, []*Path{remote}, lookup(b))
+}
+
 func TestEVPNMACIndexTracksInstalledRouteTargets(t *testing.T) {
 	rt1 := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, 1, true)
 	rt2 := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, 2, true)
@@ -455,7 +475,7 @@ func TestEVPNMACIndexTracksInstalledRouteTargets(t *testing.T) {
 	update(second)
 	require.Len(t, table.macIndex.Get(rt1, mac), 1)
 	require.Len(t, table.macIndex.Get(rt2, mac), 1)
-	require.ElementsMatch(t, []*Path{first, second}, table.GetKnownPathListWithMac(GLOBAL_RIB_NAME, 0, rt2, mac, false))
+	require.Equal(t, []*Path{second}, table.GetKnownPathListWithMac(GLOBAL_RIB_NAME, 0, rt2, mac, false))
 
 	// An unrelated ADD-PATH withdrawal must not remove a shared membership.
 	unknown := macIndexTestPath(t, peer, 1, 3, rt1)

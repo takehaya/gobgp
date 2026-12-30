@@ -4062,12 +4062,7 @@ func (s *BgpServer) ListEVPNMacPaths(rts []bgp.ExtendedCommunityInterface, mac n
 			if rt == nil {
 				continue
 			}
-			// The index matches destinations. Siblings may carry different RTs.
-			for _, path := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac, false) {
-				if path.HasRouteTarget(rt) {
-					raw = append(raw, path)
-				}
-			}
+			raw = append(raw, tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac, false)...)
 		}
 		return nil
 	}, true)
