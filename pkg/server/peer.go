@@ -915,6 +915,8 @@ func (peer *peer) hasOwnNexthop(path *table.Path, info *table.PeerInfo) bool {
 // value holds withdrawals for paths the Adj-RIB-In had accepted before and now
 // rejects, which the caller must propagate as well. They are kept apart from
 // the first one because the peer did not send them.
+// At the prefix limit keep both kinds of withdrawals. They have
+// already changed the Adj-RIB-In and will be missing at teardown.
 func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{}) ([]*table.Path, []*table.Path, []bgp.Family, bool) {
 	m := e.MsgData.(*bgp.BGPMessage)
 	update := m.Body.(*bgp.BGPUpdate)
@@ -956,13 +958,23 @@ func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{
 		for _, af := range conf.AfiSafis {
 			if isLimit := peer.isPrefixLimit(af.State.Family, &af.PrefixLimit.Config); isLimit {
 				peer.fsm.lock.Unlock()
-				return nil, nil, nil, true
+				return onlyWithdrawals(paths), withdrawals, nil, true
 			}
 		}
 		peer.fsm.lock.Unlock()
 		return paths, withdrawals, eor, false
 	}
 	return nil, nil, nil, false
+}
+
+func onlyWithdrawals(paths []*table.Path) []*table.Path {
+	var withdrawals []*table.Path
+	for _, path := range paths {
+		if path.IsWithdraw {
+			withdrawals = append(withdrawals, path)
+		}
+	}
+	return withdrawals
 }
 
 func (peer *peer) startFSM(wg *sync.WaitGroup, callback fsmCallback) {

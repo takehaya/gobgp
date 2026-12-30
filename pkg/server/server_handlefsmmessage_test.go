@@ -5193,3 +5193,125 @@ func TestPeerDownKeepsPublishedConfig(t *testing.T) {
 	assert.Zero(t, now.State.PeerAs)
 	assert.False(t, now.AfiSafis[0].MpGracefulRestart.State.EndOfRibReceived)
 }
+
+// pfxLimitUpdate sets the IPv4 prefix limit of p to limit and returns an
+// UPDATE that announces two new prefixes, enough to go over it, and
+// withdraws the given paths.
+func pfxLimitUpdate(t *testing.T, p *peer, limit uint32, withdrawn ...bgp.PathNLRI) *bgp.BGPMessage {
+	t.Helper()
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.AfiSafis[0].PrefixLimit.Config.MaxPrefixes = limit
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+
+	msg := asPathTestUpdate(t, asPathTestPath(t, p, "10.10.20.0/24", 0, 65001))
+	update := msg.Body.(*bgp.BGPUpdate)
+	extra, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.30.0/24"))
+	require.NoError(t, err)
+	update.NLRI = append(update.NLRI, bgp.PathNLRI{NLRI: extra})
+	update.WithdrawnRoutes = withdrawn
+	return msg
+}
+
+func pfxLimitWithdrawal(t *testing.T, prefix string, id uint32) bgp.PathNLRI {
+	t.Helper()
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+	require.NoError(t, err)
+	return bgp.PathNLRI{NLRI: nlri, ID: id}
+}
+
+// An UPDATE can withdraw a route and hit the prefix limit at once. The
+// withdrawal has already removed the route from the Adj-RIB-In, so session
+// cleanup cannot withdraw it later; it must reach the RIB with the UPDATE.
+func TestPrefixLimitKeepsPeerWithdrawal(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	families := []bgp.Family{bgp.RF_IPv4_UC}
+	routes := func() []*table.Path {
+		return s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families)
+	}
+	send := func(msg *bgp.BGPMessage) {
+		s.handleFSMMessage(p, &fsmMsg{MsgType: fsmMsgBGPMessage, MsgData: msg, timestamp: time.Now()})
+	}
+	send(asPathTestUpdate(t, asPathTestPath(t, p, "10.10.10.0/24", 0, 65001)))
+	require.Len(t, routes(), 1)
+
+	// The second withdrawal is for a route the peer never sent.
+	send(pfxLimitUpdate(t, p, 1,
+		pfxLimitWithdrawal(t, "10.10.10.0/24", 0),
+		pfxLimitWithdrawal(t, "10.10.99.0/24", 0)))
+	require.Len(t, p.fsm.adminStateCh, 1)
+	require.Empty(t, routes())
+
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.dropAdjRIBIn(p, families)
+		return nil
+	}, false))
+	require.Empty(t, routes())
+}
+
+// With ADD-PATH, the withdrawal at the limit removes only the path it names.
+func TestPrefixLimitKeepsAddPathWithdrawal(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	families := []bgp.Family{bgp.RF_IPv4_UC}
+	routes := func() []*table.Path {
+		return s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families)
+	}
+	send := func(msg *bgp.BGPMessage) {
+		s.handleFSMMessage(p, &fsmMsg{MsgType: fsmMsgBGPMessage, MsgData: msg, timestamp: time.Now()})
+	}
+	send(asPathTestUpdate(t, asPathTestPath(t, p, "10.10.40.0/24", 1, 65001)))
+	send(asPathTestUpdate(t, asPathTestPath(t, p, "10.10.40.0/24", 2, 65001, 65002)))
+	require.Len(t, routes(), 2)
+
+	send(pfxLimitUpdate(t, p, 2, pfxLimitWithdrawal(t, "10.10.40.0/24", 1)))
+	require.Len(t, p.fsm.adminStateCh, 1)
+	got := routes()
+	require.Len(t, got, 1)
+	require.Equal(t, uint32(2), got[0].RemoteID())
+}
+
+// A stale route that the restarted peer withdraws in an UPDATE over the
+// limit is gone too. With a changed router ID the stale route must
+// already be gone before the first UPDATE.
+func TestPrefixLimitKeepsStaleWithdrawal(t *testing.T) {
+	for _, id := range []string{"10.0.0.1", "10.0.0.2"} {
+		t.Run(id, func(t *testing.T) {
+			s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+			grDown(t, s, p)
+			families := []bgp.Family{bgp.RF_IPv4_UC}
+			routes := func() []*table.Path {
+				return s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families)
+			}
+			require.Len(t, routes(), 1)
+			require.True(t, routes()[0].IsStale())
+			open := grOpen(t, grBoth(120))
+			open.Body.(*bgp.BGPOpen).ID = netip.MustParseAddr(id)
+			grEstablish(t, s, p, open)
+			if id != "10.0.0.1" {
+				require.Empty(t, routes())
+			}
+
+			msg := pfxLimitUpdate(t, p, 1, pfxLimitWithdrawal(t, "10.10.10.0/24", 0))
+			s.handleFSMMessage(p, &fsmMsg{MsgType: fsmMsgBGPMessage, MsgData: msg, timestamp: time.Now()})
+			require.Len(t, p.fsm.adminStateCh, 1)
+			require.Empty(t, routes())
+		})
+	}
+}
+
+func TestPrefixLimitKeepsRejectedReplacementWithdrawal(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	send := func(msg *bgp.BGPMessage) {
+		s.handleFSMMessage(p, &fsmMsg{MsgType: fsmMsgBGPMessage, MsgData: msg, timestamp: time.Now()})
+	}
+	families := []bgp.Family{bgp.RF_IPv4_UC}
+	send(asPathTestUpdate(t, asPathTestPath(t, p, "10.10.20.0/24", 0, 65001)))
+	require.Len(t, s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families), 1)
+	msg := pfxLimitUpdate(t, p, 2)
+	loop := asPathTestUpdate(t, asPathTestPath(t, p, "10.10.20.0/24", 0, 65001, 65000))
+	msg.Body.(*bgp.BGPUpdate).PathAttributes = loop.Body.(*bgp.BGPUpdate).PathAttributes
+	send(msg)
+	require.Len(t, p.fsm.adminStateCh, 1)
+	require.Empty(t, s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families))
+}

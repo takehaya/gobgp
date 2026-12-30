@@ -2740,6 +2740,7 @@ func (s *BgpServer) handleFSMMessage(peer *peer, e *fsmMsg) {
 		case bgp.BGP_MSG_UPDATE:
 			pathList, withdrawals, eor, isLimit := peer.handleUpdate(e, s.rrClusterIDs)
 			if isLimit {
+				s.propagateUpdate(peer, append(withdrawals, pathList...))
 				_ = s.setAdminState(peer.ID(), "", adminStatePfxCt)
 				return
 			}
