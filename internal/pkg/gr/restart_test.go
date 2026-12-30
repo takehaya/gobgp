@@ -245,3 +245,36 @@ func TestRestart_PeerAddedNoFamilies(t *testing.T) {
 	assert.Equal(t, []DeferralTimer{{peerB, v4}}, a.StartTimers)
 	assert.True(t, r.Restarting())
 }
+
+// A family that went to a session before it was waited for is not waited
+// for later: the restart does not begin in it. The other families of the
+// peer still begin the restart, and a session established in a family that
+// waits does not release it.
+func TestRestart_PeerAddedAfterAdvertised(t *testing.T) {
+	r := &Restart{}
+	assert.Equal(t, RestartActions{}, r.PeerEstablished(peerA, Negotiated{Families: map[bgp.Family]bool{v4: true}}))
+	assert.False(t, r.Restarting())
+	assert.False(t, r.Deferred(v4))
+
+	a := r.PeerAdded(peerB, []bgp.Family{v4, v6})
+	assert.Equal(t, []DeferralTimer{{peerB, v6}}, a.StartTimers)
+	assert.True(t, r.Restarting())
+	assert.False(t, r.Deferred(v4))
+	assert.True(t, r.Deferred(v6))
+
+	assert.Equal(t, RestartActions{}, r.PeerEstablished(peerC, Negotiated{Families: both}))
+	assert.True(t, r.Deferred(v6))
+	assert.Equal(t, RestartActions{StopTimers: []DeferralTimer{{peerB, v6}}, Released: []bgp.Family{v6}}, r.EORReceived(peerB, v6))
+	assert.False(t, r.Restarting())
+}
+
+// A peer whose families all went to a session already does not begin the
+// restart.
+func TestRestart_PeerAddedAllAdvertised(t *testing.T) {
+	r := &Restart{}
+	r.PeerEstablished(peerA, Negotiated{Families: both, GR: grCap(120, grTuple(v4, true))})
+	assert.Equal(t, RestartActions{}, r.PeerAdded(peerB, []bgp.Family{v4, v6}))
+	assert.False(t, r.Restarting())
+	assert.False(t, r.Deferred(v4))
+	assert.False(t, r.Deferred(v6))
+}

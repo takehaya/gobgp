@@ -235,6 +235,18 @@ type BgpServer struct {
 	restartMu     sync.Mutex
 	restart       gr.Restart
 	restartTimers map[gr.DeferralTimer]*time.Timer
+	// restartDynamic is the dynamic neighbors that took part in our own
+	// graceful restart, by address. A neighbor that connects again during
+	// the restart is not waited for again, like a static peer whose
+	// session ends (gr.Restart.PeerDown). It only grows within the restart
+	// windows and before the restart is over, so by the addresses that
+	// connect in that time, and it is dropped when a restart that began
+	// is over.
+	restartDynamic map[netip.Addr]struct{}
+	// startedAt is when StartBgp configured the server, with its monotonic
+	// clock reading. A peer takes part in our own graceful restart only
+	// within its restart window after it (restartWindow).
+	startedAt atomic.Pointer[time.Time]
 	// manage lifecycle of the server
 	// isServing is set by Serve and is never cleared. It says that Serve was
 	// entered, not that it is still running. A server cannot be served twice:
@@ -531,6 +543,13 @@ func (s *BgpServer) passConnToPeer(conn net.Conn) {
 
 		s.neighborMap[addr] = peer
 		s.rebuildLocalClusterIDs()
+		// The peer group is part of our own graceful restart: so is the
+		// neighbor. It is added before its FSM starts, so the OPEN carries
+		// the Restart State and Forwarding State bits while the restart
+		// goes on.
+		if conf.GracefulRestart.State.LocalRestarting && !conf.Config.AdminDown {
+			s.restartDynamicPeerAdded(peer, addr, conf)
+		}
 		// As with static peers, an unspecified source waits for Established.
 		if s.bfdServer != nil && conf.Bfd.Config.Enabled {
 			if err := s.addBFDPeer(conf); err != nil {
@@ -2032,6 +2051,11 @@ func (s *BgpServer) stopNeighbor(peer *peer, oldState bgp.FSMState, e *fsmMsg) {
 		s.rebuildLocalClusterIDs()
 		// Drop the policy assignment without touching the global assignment.
 		s.policy.DeletePeerPolicy(peer.ID())
+		s.restartMu.Lock()
+		if peer.restartStateTimer != nil {
+			peer.restartStateTimer.Stop()
+		}
+		s.restartMu.Unlock()
 		s.restartEvent(func(r *gr.Restart) gr.RestartActions {
 			return r.PeerRemoved(peer.ID())
 		})
@@ -2176,19 +2200,32 @@ func (s *BgpServer) grAbort(peer *peer) {
 
 // restartEvent passes an event of our own graceful restart to restart and
 // runs the actions that come back. When the event ends the restart, the
-// LocalRestarting state of every peer is cleared.
+// LocalRestarting state of every peer whose restart window is over is
+// cleared; the others lose it when their window ends
+// (clearLocalRestartingAfter).
 func (s *BgpServer) restartEvent(event func(*gr.Restart) gr.RestartActions) {
 	s.restartMu.Lock()
 	was := s.restart.Restarting()
 	a := event(&s.restart)
 	ended := was && !s.restart.Restarting()
+	if ended {
+		s.restartDynamic = nil
+	}
 	s.restartMu.Unlock()
 	s.runRestartActions(a, 0)
 	if ended {
 		for _, p := range s.neighborMap {
-			s.setLocalRestarting(p, false)
+			if s.restartWindowLeft(p.fsm.pConf.ReadOnly()) < 0 {
+				s.setLocalRestarting(p, false)
+			}
 		}
 	}
+}
+
+// restartWindowLeft is what is left of the restart window of a peer
+// configured with c: negative when it is over.
+func (s *BgpServer) restartWindowLeft(c *oc.Neighbor) time.Duration {
+	return restartWindow(c) - time.Since(*s.startedAt.Load())
 }
 
 // deferred reports whether family f is not advertised yet because of our
@@ -2202,24 +2239,127 @@ func (s *BgpServer) deferred(f bgp.Family) bool {
 // restartPeerAdded makes the End-of-RIB marker of a new peer awaited by our
 // own graceful restart, in the families it is configured with. It is called
 // when the peer is added with LocalRestarting set: by the configuration
-// file when gobgpd is started with -r, or through the API.
+// file when gobgpd is started with -r, through the API, or when a dynamic
+// neighbor of a peer group with LocalRestarting set connects.
+//
+// The peer keeps LocalRestarting, and so the Restart State and Forwarding
+// State bits in its OPEN, until its restart window ends: its helper may
+// keep our routes until then, and the Forwarding State bit keeps them until
+// our End-of-RIB marker. It is waited for only in the families that wait
+// still, or that the restart begins with it. A peer added after its window
+// takes no part, and its LocalRestarting state is cleared.
 func (s *BgpServer) restartPeerAdded(peer *peer, c *oc.Neighbor) {
+	left := s.restartWindowLeft(c)
+	if left < 0 {
+		s.logger.Info("peer added after its restart window, not part of the restart",
+			slog.String("Topic", "Peer"),
+			slog.String("Key", peer.ID()),
+			slog.Duration("Window", restartWindow(c)))
+		s.setLocalRestarting(peer, false)
+		return
+	}
 	families, _ := oc.AfiSafis(c.AfiSafis).ToRfList()
 	deferral := time.Duration(c.GracefulRestart.Config.DeferralTime) * time.Second
 	s.restartMu.Lock()
 	a := s.restart.PeerAdded(peer.ID(), families)
 	s.restartMu.Unlock()
-	if len(a.StartTimers) == 0 {
-		// Nothing is awaited: the restart is over, or every family of
-		// the peer was released already.
-		s.setLocalRestarting(peer, false)
-	}
+	s.clearLocalRestartingAfter(peer, left)
 	s.runRestartActions(a, deferral)
 }
 
-// setLocalRestarting sets the LocalRestarting state of the peer. The state
-// mirrors restart.Restarting() for the API and for the Restart State bit of
-// the OPEN message that the FSM sends.
+// clearLocalRestartingAfter clears the LocalRestarting state of a peer when
+// d has passed, the end of its restart window, unless our own graceful
+// restart still waits for it: the end of the restart clears it then
+// (restartEvent). A peer has one such timer; it is stopped when the peer is
+// deleted.
+func (s *BgpServer) clearLocalRestartingAfter(peer *peer, d time.Duration) {
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	if peer.restartStateTimer != nil {
+		peer.restartStateTimer.Stop()
+	}
+	peer.restartStateTimer = time.AfterFunc(d, func() {
+		//nolint: errcheck // the server is stopping
+		s.mgmtOperation(func() error {
+			s.restartMu.Lock()
+			waits := s.restart.Waits(peer.ID())
+			s.restartMu.Unlock()
+			if !waits {
+				s.setLocalRestarting(peer, false)
+			}
+			return nil
+		}, false)
+	})
+}
+
+// restartDynamicPeerAdded is restartPeerAdded for a dynamic neighbor at
+// addr that connects. One that took part already is not waited for again:
+// a neighbor that connects again and again would hold the families back
+// each time. It keeps LocalRestarting for its window, like a static peer
+// whose session came back. Only neighbors that connect within their
+// window, before the restart is over, are recorded.
+func (s *BgpServer) restartDynamicPeerAdded(peer *peer, addr netip.Addr, c *oc.Neighbor) {
+	left := s.restartWindowLeft(c)
+	s.restartMu.Lock()
+	_, again := s.restartDynamic[addr]
+	if left >= 0 && !again && !s.restart.Over() {
+		if s.restartDynamic == nil {
+			s.restartDynamic = make(map[netip.Addr]struct{})
+		}
+		s.restartDynamic[addr] = struct{}{}
+	}
+	s.restartMu.Unlock()
+	switch {
+	case left < 0:
+		s.setLocalRestarting(peer, false)
+	case again:
+		s.clearLocalRestartingAfter(peer, left)
+	default:
+		s.restartPeerAdded(peer, c)
+	}
+}
+
+// restartPeerEnabled adds a peer that was shut down and is enabled to our
+// own graceful restart when it has LocalRestarting: a peer shut down is not
+// waited for (addNeighbor, setAdminState). A peer that was up is left
+// alone, so that a marker it sent is not awaited again.
+func (s *BgpServer) restartPeerEnabled(peer *peer) {
+	c := peer.fsm.pConf.ReadOnly()
+	if c.GracefulRestart.State.LocalRestarting {
+		s.restartPeerAdded(peer, c)
+	}
+}
+
+// restartWindow is how long after the start of the server a peer may take
+// part in our own graceful restart: the Hold Time of the peer and its
+// Restart Time, plus the longest Long-Lived Stale Time of its families when
+// long-lived graceful restart is enabled. The sessions of the previous run
+// ended before the start. A helper notices that a Hold Time later at most,
+// when the connection was not closed, and keeps our routes stale for the
+// rest at most (RFC 4724 Section 4.2, RFC 9494 Section 4.2). After the
+// window no helper has routes left to keep, and a deferral that began then
+// would only hold back the routes of every established session. The values
+// are the ones configured now: a previous run with longer ones is not
+// covered, nor is a helper with no Hold Time that never notices the end of
+// the previous session.
+func restartWindow(c *oc.Neighbor) time.Duration {
+	window := time.Duration(c.Timers.Config.HoldTime*float64(time.Second)) +
+		time.Duration(c.GracefulRestart.Config.RestartTime)*time.Second
+	if !c.GracefulRestart.Config.LongLivedEnabled {
+		return window
+	}
+	var longest uint32
+	for _, a := range c.AfiSafis {
+		if l := a.LongLivedGracefulRestart.Config; l.Enabled && l.RestartTime > longest {
+			longest = l.RestartTime
+		}
+	}
+	return window + time.Duration(longest)*time.Second
+}
+
+// setLocalRestarting sets the LocalRestarting state of the peer: whether the
+// OPEN messages that the FSM sends carry the Restart State and Forwarding
+// State bits of our own graceful restart. The API reports it too.
 func (s *BgpServer) setLocalRestarting(peer *peer, v bool) {
 	peer.fsm.lock.Lock()
 	conf := peer.fsm.pConf.ReadCopy()
@@ -3368,6 +3508,8 @@ func (s *BgpServer) StartBgp(ctx context.Context, r *api.StartBgpRequest) error 
 			return err
 		}
 		s.bgpConfig.Global = *c
+		started := time.Now()
+		s.startedAt.Store(&started)
 		if s.bfdServer != nil {
 			s.bfdServer.listenInterface = g.BindToDevice
 			if err := s.bfdServer.Start(ctx, oc.BfdConfig{Port: BfdServerPort}); err != nil {
@@ -4297,8 +4439,18 @@ func (s *BgpServer) addNeighbor(c *oc.Neighbor) error {
 		slog.String("Key", addr))
 	s.neighborMap[ipAddr] = peer
 	s.rebuildLocalClusterIDs()
+	// A peer added shut down opens no session and sends no End-of-RIB
+	// marker, so it is not waited for. It keeps LocalRestarting for its
+	// window and is added to the restart when it is enabled within it
+	// (setAdminState).
 	if c.GracefulRestart.State.LocalRestarting {
-		s.restartPeerAdded(peer, c)
+		if !c.Config.AdminDown {
+			s.restartPeerAdded(peer, c)
+		} else if left := s.restartWindowLeft(c); left >= 0 {
+			s.clearLocalRestartingAfter(peer, left)
+		} else {
+			s.setLocalRestarting(peer, false)
+		}
 	}
 	if s.bfdServer != nil {
 		if err := s.addBFDPeer(c); err != nil {
@@ -4732,6 +4884,12 @@ func (s *BgpServer) updatePeerGroup(pg *oc.PeerGroup) (needsSoftResetIn bool, er
 		}
 	}
 
+	// The neighbors of a dynamic range keep taking part in our own
+	// graceful restart: the caller passes the configuration, not that
+	// state.
+	if group.Conf.GracefulRestart.State.LocalRestarting {
+		pg.GracefulRestart.State.LocalRestarting = true
+	}
 	group.Conf = pg
 
 	for i := range members {
@@ -4870,6 +5028,11 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) (needsSoftResetIn bool, err e
 
 			peer.fsm.logger.Error("failed to delete neighbor", slog.String("Err", err.Error()))
 			return needsSoftResetIn, err
+		}
+		// The peer keeps its part in our own graceful restart: the caller
+		// passes the configuration, not that state.
+		if original.GracefulRestart.State.LocalRestarting {
+			c.GracefulRestart.State.LocalRestarting = true
 		}
 		err = s.addNeighbor(c)
 		if err != nil {
@@ -5070,21 +5233,34 @@ func (s *BgpServer) setAdminState(addr, communication string, state adminState) 
 		return err
 	}
 	for _, peer := range peers {
-		f := func(stateOp *adminStateOperation, message string) {
+		f := func(stateOp *adminStateOperation, message string) bool {
 			select {
 			case peer.fsm.adminStateCh <- *stateOp:
 				debuglog.Log(peer.fsm.logger, "set admin state", slog.String("Message", message))
+				return true
 			default:
 				peer.fsm.logger.Warn("too many admin state requests are queued")
 				err = fmt.Errorf("too many admin state requests are queued for peer %s", peer.ID())
+				return false
 			}
 		}
 		switch state {
 		case adminStateUp:
-			f(&adminStateOperation{adminStateUp, nil}, "adminStateUp requested")
+			// The admin state the FSM has before it takes the request.
+			wasDown := peer.AdminState() != adminStateUp
+			if f(&adminStateOperation{adminStateUp, nil}, "adminStateUp requested") && wasDown {
+				s.restartPeerEnabled(peer)
+			}
 		case adminStateDown:
-			f(&adminStateOperation{adminStateDown, newAdministrativeCommunication(communication)}, "adminStateDown requested")
+			queued := f(&adminStateOperation{adminStateDown, newAdministrativeCommunication(communication)}, "adminStateDown requested")
 			s.grAbort(peer)
+			// A peer shut down sends no End-of-RIB marker: our own
+			// restart does not wait for it any more.
+			if queued {
+				s.restartEvent(func(r *gr.Restart) gr.RestartActions {
+					return r.PeerDown(peer.ID())
+				})
+			}
 		case adminStatePfxCt:
 			f(&adminStateOperation{adminStatePfxCt, nil}, "adminStatePfxCt requested")
 		}
