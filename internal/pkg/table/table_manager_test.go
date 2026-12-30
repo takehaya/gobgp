@@ -16,7 +16,7 @@
 package table
 
 import (
-	_ "fmt"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -2871,15 +2871,20 @@ func TestProcessMessageExternalPeerOriginValidationStateDiscarded(t *testing.T) 
 func TestHandleMacMobility(t *testing.T) {
 	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
 	mac := "00:11:22:33:44:55"
-	newMacPath := func(source *PeerInfo, rdAdmin uint16, esi bgp.EthernetSegmentIdentifier, seq uint32, sticky bool) *Path {
+	// A negative seq leaves out the MAC Mobility community.
+	newMacPath := func(source *PeerInfo, rdAdmin uint16, esi bgp.EthernetSegmentIdentifier, seq int, sticky bool) *Path {
 		nlri, err := bgp.NewEVPNMacIPAdvertisementRoute(bgp.NewRouteDistinguisherTwoOctetAS(rdAdmin, 1), esi, 0, mac, netip.Addr{}, []uint32{100})
 		assert.NoError(t, err)
 		mp, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_EVPN, []bgp.PathNLRI{{NLRI: nlri}}, netip.MustParseAddr("10.0.0.1"))
 		assert.NoError(t, err)
+		ecs := []bgp.ExtendedCommunityInterface{rt}
+		if seq >= 0 {
+			ecs = append(ecs, bgp.NewMacMobilityExtended(uint32(seq), sticky))
+		}
 		attrs := []bgp.PathAttributeInterface{
 			bgp.NewPathAttributeOrigin(0),
 			mp,
-			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt, bgp.NewMacMobilityExtended(seq, sticky)}),
+			bgp.NewPathAttributeExtendedCommunities(ecs),
 		}
 		return NewPath(bgp.RF_EVPN, source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
 	}
@@ -2903,32 +2908,41 @@ func TestHandleMacMobility(t *testing.T) {
 		{name: "same value, different type", local: one, peer: bgp.EthernetSegmentIdentifier{Type: bgp.ESI_MAC, Value: one.Value}, withdrawn: true},
 		{name: "short value", local: esi(1), peer: one},
 		{name: "long value", local: esi(1, 0, 0, 0, 0, 0, 0, 0, 0, 2), peer: one},
-		{name: "single-homed", local: zero, peer: zero, withdrawn: true},
-		{name: "implicit zero", local: esi(), peer: esi(), withdrawn: true},
+		{name: "zero ESI on both", local: zero, peer: zero},
+		{name: "implicit zero on both", local: esi(), peer: esi()},
+		{name: "implicit and explicit zero", local: esi(), peer: zero},
+		{name: "zero ESI on the local path only", local: zero, peer: one, withdrawn: true},
+		{name: "zero ESI on the received path only", local: one, peer: zero, withdrawn: true},
+		{name: "zero value, nonzero type", local: zero, peer: bgp.EthernetSegmentIdentifier{Type: bgp.ESI_LACP, Value: zero.Value}, withdrawn: true},
 		{name: "sticky local", local: one, peer: two, localSticky: true},
 		{name: "sticky local, sticky remote", local: one, peer: two, localSticky: true, remoteSticky: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			manager := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
-			local := newMacPath(nil, 1, tc.local, 0, tc.localSticky)
-			manager.Update(local)
-
-			moved := newMacPath(remote, 2, tc.peer, 5, tc.remoteSticky)
-			withdrawals := manager.handleMacMobility(moved)
-			manager.Update(moved)
-
-			if tc.withdrawn {
-				if assert.Len(t, withdrawals, 1) {
-					assert.True(t, withdrawals[0].IsWithdraw)
-					assert.Equal(t, local.GetNlri().String(), withdrawals[0].GetNlri().String())
-				}
-			} else {
-				assert.Empty(t, withdrawals)
+		for _, seq := range []struct{ local, peer int }{{-1, 0}, {-1, 5}, {0, 5}} {
+			if tc.localSticky && seq.local < 0 {
+				continue // the sticky flag is in the community
 			}
-			hw, _ := net.ParseMAC(mac)
-			kept := slices.ContainsFunc(manager.GetPathListWithMac(GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, rt, hw), (*Path).IsLocal)
-			assert.Equal(t, !tc.withdrawn, kept, "the local path is in the table")
-		})
+			t.Run(fmt.Sprintf("%s/local %d, peer %d", tc.name, seq.local, seq.peer), func(t *testing.T) {
+				manager := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+				local := newMacPath(nil, 1, tc.local, seq.local, tc.localSticky)
+				manager.Update(local)
+
+				moved := newMacPath(remote, 2, tc.peer, seq.peer, tc.remoteSticky)
+				withdrawals := manager.handleMacMobility(moved)
+				manager.Update(moved)
+
+				if tc.withdrawn {
+					if assert.Len(t, withdrawals, 1) {
+						assert.True(t, withdrawals[0].IsWithdraw)
+						assert.Equal(t, local.GetNlri().String(), withdrawals[0].GetNlri().String())
+					}
+				} else {
+					assert.Empty(t, withdrawals)
+				}
+				hw, _ := net.ParseMAC(mac)
+				kept := slices.ContainsFunc(manager.GetPathListWithMac(GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, rt, hw), (*Path).IsLocal)
+				assert.Equal(t, !tc.withdrawn, kept, "the local path is in the table")
+			})
+		}
 	}
 }
 

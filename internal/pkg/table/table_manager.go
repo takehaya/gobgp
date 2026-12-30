@@ -356,17 +356,19 @@ func (manager *TableManager) Update(newPath *Path) []*Update {
 	return updates
 }
 
+// wireESI returns the type and the nine value octets as sent on the wire.
+func wireESI(esi bgp.EthernetSegmentIdentifier) (key [10]byte) {
+	key[0] = byte(esi.Type)
+	copy(key[1:], esi.Value)
+	return key
+}
+
 // SameEthernetSegment reports whether two PEs advertise the same Ethernet
 // segment. Compare the ten octets sent on the wire. A zero ESI identifies
 // a single-homed site and cannot identify a segment shared by two PEs.
 func SameEthernetSegment(a, b bgp.EthernetSegmentIdentifier) bool {
-	wire := func(esi bgp.EthernetSegmentIdentifier) (key [10]byte) {
-		key[0] = byte(esi.Type)
-		copy(key[1:], esi.Value)
-		return key
-	}
-	key := wire(a)
-	return key != [10]byte{} && key == wire(b)
+	key := wireESI(a)
+	return key != [10]byte{} && key == wireESI(b)
 }
 
 // EVPN MAC MOBILITY HANDLING
@@ -433,7 +435,12 @@ func (manager *TableManager) handleMacMobility(path *Path) []*Path {
 			continue
 		}
 		e2, et2, m2, s2, i2 := f(path2)
-		if et1 == et2 && bytes.Equal(m1, m2) && !SameEthernetSegment(e1, e2) {
+		// Two zero ESIs are equal here, unlike in SameEthernetSegment. An
+		// embedding application may advertise a host attached to two PEs
+		// with ESI 0, and both routes must stay. RFC 7432 section 5 says
+		// "ESI 0 denotes a single-homed site", so a restore must not assume
+		// a shared segment and take the MAC from the other PE.
+		if et1 == et2 && bytes.Equal(m1, m2) && wireESI(e1) != wireESI(e2) {
 			if s1 > s2 || s1 == s2 && i1.Compare(i2) < 0 {
 				pathList = append(pathList, path2.Clone(true))
 			}
