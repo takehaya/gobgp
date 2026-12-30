@@ -1873,7 +1873,9 @@ func Test_TxDiagnostic(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 
-	p := NewBfdPeer(&mockPeerState{}, slog.Default(), netip.MustParseAddr("127.0.0.1"), oc.BfdConfig{
+	// The peer logs from the goroutine that sends the packets, so a log write
+	// that blocks, e.g. on a busy disk, would delay them past the deadlines below.
+	p := NewBfdPeer(&mockPeerState{}, slog.New(slog.DiscardHandler), netip.MustParseAddr("127.0.0.1"), oc.BfdConfig{
 		Port:                     14704,
 		Enabled:                  true,
 		DetectionMultiplier:      5,
