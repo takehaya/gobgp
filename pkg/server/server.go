@@ -2847,21 +2847,9 @@ func (s *BgpServer) StopBgp(ctx context.Context, r *api.StopBgpRequest) error {
 			}
 			finalizers = append(finalizers, finalize)
 		}
-		for _, l := range s.listeners {
-			l.Close()
-		}
-		// The listeners are closed, so nothing sends to acceptCh any
-		// more. This function runs on the Serve goroutine, the only
-		// receiver, so close the connections that no peer took.
-	drain:
-		for {
-			select {
-			case conn := <-s.acceptCh:
-				conn.Close()
-			default:
-				break drain
-			}
-		}
+		closeListeners(s.listeners, s.acceptCh)
+		s.listeners = nil
+		s.acceptCh = nil
 		s.keychainStore.clearAllKeychains()
 		s.bgpConfig.Global = oc.Global{}
 		return nil
@@ -3365,15 +3353,9 @@ func (s *BgpServer) StartBgp(ctx context.Context, r *api.StartBgpRequest) error 
 		}
 
 		if c.Config.Port > 0 {
-			acceptCh := make(chan net.Conn, 32)
-			for _, addr := range c.Config.LocalAddressList {
-				l, err := netutils.NewTCPListener(s.logger, addr.String(), uint32(c.Config.Port), g.BindToDevice, acceptCh)
-				if err != nil {
-					return err
-				}
-				s.listeners = append(s.listeners, l)
+			if err := s.openListeners(c.Config, c.Config.Port, nil); err != nil {
+				return err
 			}
-			s.acceptCh = acceptCh
 		}
 
 		rfs := locRibFamilies()

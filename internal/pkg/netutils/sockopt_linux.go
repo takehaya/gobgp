@@ -87,7 +87,13 @@ func SetTCPMD5SigSockopt(l *net.TCPListener, bindInterface string, address strin
 	if err != nil {
 		return err
 	}
+	return SetTCPMD5SigRawConn(sc, bindInterface, address, key)
+}
 
+// SetTCPMD5SigRawConn is SetTCPMD5SigSockopt on a socket that may not
+// listen yet, such as one passed to a listener's control function.
+func SetTCPMD5SigRawConn(sc syscall.RawConn, bindInterface string, address string, key string) error {
+	var err error
 	var link netlink.Link
 	if bindInterface != "" {
 		link, err = netlink.LinkByName(bindInterface)
