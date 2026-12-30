@@ -192,6 +192,47 @@ func TestRestoreEVPNMacPath(t *testing.T) {
 	require.Nil(t, r, "already present")
 }
 
+func TestRestoreEVPNMacPathSegment(t *testing.T) {
+	zero := bgp.EthernetSegmentIdentifier{Value: make([]byte, 9)}
+	one := bgp.EthernetSegmentIdentifier{Value: []byte{1, 0, 0, 0, 0, 0, 0, 0, 0}}
+	typed := bgp.EthernetSegmentIdentifier{Type: bgp.ESI_MAC, Value: zero.Value}
+	for _, tc := range []struct {
+		name        string
+		local, peer bgp.EthernetSegmentIdentifier
+		shared      bool
+	}{
+		{name: "single-homed", local: zero, peer: zero},
+		{name: "implicit zero", peer: zero},
+		{name: "short value", local: bgp.EthernetSegmentIdentifier{Value: []byte{1}}, peer: one, shared: true},
+		{name: "nonzero type", local: typed, peer: typed, shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startEVPNTestServer(t)
+			p := newEVPNTestPeer(t, s, "10.1.142.66")
+			remote := newEVPNMacPath(t, p.peerInfo.Load(), 2, tc.peer, 2, false)
+			s.propagateUpdate(p, []*table.Path{remote})
+			local := toPathApiUtil(newEVPNMacPath(t, nil, 1, tc.local, 0, false))
+			r, err := s.RestoreEVPNMacPath(local)
+			require.NoError(t, err)
+			if tc.shared {
+				require.NotNil(t, r)
+				require.Equal(t, uint32(3), r.Sequence)
+				return
+			}
+			require.Nil(t, r)
+			mac, err := net.ParseMAC(evpnMac)
+			require.NoError(t, err)
+			paths := s.globalRib.GetPathListWithMac(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, remote.GetRouteTargets()[0], mac)
+			require.Len(t, paths, 1)
+			require.False(t, paths[0].IsLocal())
+			s.propagateUpdate(p, []*table.Path{remote.Clone(true)})
+			r, err = s.RestoreEVPNMacPath(local)
+			require.NoError(t, err)
+			require.NotNil(t, r, "the peer withdrew its MAC")
+		})
+	}
+}
+
 // A peer with the same RD may already own best when mobility removes
 // the local path. The local producer still needs the precise withdrawal.
 func TestEVPNMacWithdrawNonBest(t *testing.T) {

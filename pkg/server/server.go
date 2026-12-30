@@ -4114,6 +4114,7 @@ type RestoreEVPNMacResponse struct {
 
 // RestoreEVPNMacPath adds a missing local MAC/IP advertisement only if
 // no peer in the same MAC-VRF advertises the MAC on another segment.
+// Two single-homed advertisements always refer to different segments.
 // A nil response without an error means the route no longer needs a
 // restore. A separate ListEVPNMacPaths and AddPath would let a new peer
 // update take effect between the check and the local advertisement.
@@ -4238,7 +4239,7 @@ func blocksMACRestore(want *bgp.EVPNMacIPAdvertisementRoute, path *table.Path) b
 	if m := mobilityCommunity(path); m != nil && m.Sequence == math.MaxUint32 {
 		return true
 	}
-	return got.ESI.Type != want.ESI.Type || !bytes.Equal(got.ESI.Value, want.ESI.Value)
+	return !table.SameEthernetSegment(got.ESI, want.ESI)
 }
 
 func (s *BgpServer) getRibInfo(addr string, family bgp.Family) (info *table.TableInfo, err error) {

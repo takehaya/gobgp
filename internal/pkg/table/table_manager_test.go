@@ -2871,8 +2871,7 @@ func TestProcessMessageExternalPeerOriginValidationStateDiscarded(t *testing.T) 
 func TestHandleMacMobility(t *testing.T) {
 	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
 	mac := "00:11:22:33:44:55"
-	newMacPath := func(source *PeerInfo, rdAdmin uint16, esiByte byte, seq uint32, sticky bool) *Path {
-		esi := bgp.EthernetSegmentIdentifier{Type: bgp.ESI_ARBITRARY, Value: []byte{esiByte, esiByte, esiByte, esiByte, esiByte, esiByte, esiByte, esiByte, esiByte}}
+	newMacPath := func(source *PeerInfo, rdAdmin uint16, esi bgp.EthernetSegmentIdentifier, seq uint32, sticky bool) *Path {
 		nlri, err := bgp.NewEVPNMacIPAdvertisementRoute(bgp.NewRouteDistinguisherTwoOctetAS(rdAdmin, 1), esi, 0, mac, netip.Addr{}, []uint32{100})
 		assert.NoError(t, err)
 		mp, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_EVPN, []bgp.PathNLRI{{NLRI: nlri}}, netip.MustParseAddr("10.0.0.1"))
@@ -2886,33 +2885,35 @@ func TestHandleMacMobility(t *testing.T) {
 	}
 	remote := &PeerInfo{AS: 65000, LocalAS: 65000, ID: netip.MustParseAddr("10.0.0.2"), Address: netip.MustParseAddr("10.0.0.2")}
 
+	esi := func(value ...byte) bgp.EthernetSegmentIdentifier {
+		return bgp.EthernetSegmentIdentifier{Value: value}
+	}
+	one := esi(1, 0, 0, 0, 0, 0, 0, 0, 0)
+	two := esi(2, 0, 0, 0, 0, 0, 0, 0, 0)
+	zero := esi(make([]byte, 9)...)
 	for _, tc := range []struct {
-		name          string
-		sameValue     bool
-		differentType bool
-		localSticky   bool
-		remoteSticky  bool
-		withdrawn     bool
+		name         string
+		local, peer  bgp.EthernetSegmentIdentifier
+		localSticky  bool
+		remoteSticky bool
+		withdrawn    bool
 	}{
-		{name: "local", withdrawn: true},
-		{name: "same ESI", sameValue: true},
-		{name: "same value, different type", sameValue: true, differentType: true, withdrawn: true},
-		{name: "sticky local", localSticky: true},
-		{name: "sticky local, sticky remote", localSticky: true, remoteSticky: true},
+		{name: "local", local: one, peer: two, withdrawn: true},
+		{name: "same ESI", local: one, peer: one},
+		{name: "same value, different type", local: one, peer: bgp.EthernetSegmentIdentifier{Type: bgp.ESI_MAC, Value: one.Value}, withdrawn: true},
+		{name: "short value", local: esi(1), peer: one},
+		{name: "long value", local: esi(1, 0, 0, 0, 0, 0, 0, 0, 0, 2), peer: one},
+		{name: "single-homed", local: zero, peer: zero, withdrawn: true},
+		{name: "implicit zero", local: esi(), peer: esi(), withdrawn: true},
+		{name: "sticky local", local: one, peer: two, localSticky: true},
+		{name: "sticky local, sticky remote", local: one, peer: two, localSticky: true, remoteSticky: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
-			local := newMacPath(nil, 1, 1, 0, tc.localSticky)
+			local := newMacPath(nil, 1, tc.local, 0, tc.localSticky)
 			manager.Update(local)
 
-			value := byte(2)
-			if tc.sameValue {
-				value = 1
-			}
-			moved := newMacPath(remote, 2, value, 5, tc.remoteSticky)
-			if tc.differentType {
-				moved.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).ESI.Type = bgp.ESI_MAC
-			}
+			moved := newMacPath(remote, 2, tc.peer, 5, tc.remoteSticky)
 			withdrawals := manager.handleMacMobility(moved)
 			manager.Update(moved)
 
