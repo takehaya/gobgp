@@ -161,3 +161,32 @@ func TestListEVPNMacPathsSharedDestination(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []netip.Addr{p1.peerInfo.Load().Address}, got)
 }
+
+func TestRestoreEVPNMacPath(t *testing.T) {
+	s := startEVPNTestServer(t)
+	peer := newEVPNTestPeer(t, s, "10.1.142.66")
+	local := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 0, false))
+	_, err := s.RestoreEVPNMacPath(nil)
+	require.Error(t, err)
+	// A different IP on the same MAC can veto a restore. This peer
+	// differs only in the ESI type and returns after the initial lookup.
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
+	other := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 2, true)
+	esi := evpnESI1
+	esi.Type = bgp.ESI_MAC
+	push := func(rt bgp.ExtendedCommunityInterface) {
+		p := newEVPNMacRoutePath(t, peer.peerInfo.Load(), 2, esi, evpnMac, netip.MustParseAddr("192.0.2.9"), []bgp.ExtendedCommunityInterface{rt}, false)
+		s.propagateUpdate(peer, []*table.Path{p})
+	}
+	push(rt)
+	r, err := s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.Nil(t, r)
+	push(other)
+	r, err = s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	r, err = s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.Nil(t, r, "already present")
+}

@@ -4090,6 +4090,69 @@ func (s *BgpServer) ListEVPNMacPaths(rts []bgp.ExtendedCommunityInterface, mac n
 	return nil
 }
 
+// RestoreEVPNMacPath adds a missing local MAC/IP advertisement only if
+// no peer in the same MAC-VRF advertises the MAC on another segment.
+// A nil response without an error means the route no longer needs a
+// restore. A separate ListEVPNMacPaths and AddPath would let a new peer
+// update take effect between the check and the local advertisement.
+func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*apiutil.AddPathResponse, error) {
+	if p == nil || p.Family != bgp.RF_EVPN || p.Withdrawal || p.PeerASN != 0 || p.PeerAddress.IsValid() {
+		return nil, errors.New("expected a local EVPN advertisement")
+	}
+	nlri, ok := p.Nlri.(*bgp.EVPNNLRI)
+	if !ok || nlri == nil || nlri.RouteType != bgp.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT {
+		return nil, errors.New("expected an EVPN MAC/IP advertisement")
+	}
+	mac, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	if !ok || mac == nil || len(mac.MacAddress) != 6 || mac.RD == nil {
+		return nil, errors.New("invalid EVPN MAC/IP advertisement")
+	}
+	path, err := apiutil2Path(p, false)
+	if err != nil {
+		return nil, err
+	}
+	targets := path.GetRouteTargets()
+	if len(targets) == 0 {
+		return nil, errors.New("missing route target")
+	}
+	var added *apiutil.AddPathResponse
+	err = s.mgmtOperation(func() error {
+		tbl, ok := s.globalRib.GetTable(bgp.RF_EVPN)
+		if !ok {
+			return fmt.Errorf("address family: %s not supported", bgp.RF_EVPN)
+		}
+		for _, rt := range targets {
+			for _, installed := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false) {
+				if blocksMACRestore(mac, installed) {
+					return nil
+				}
+			}
+		}
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return err
+		}
+		path.SetUUID(id)
+		if err := s.addPathList("", []*table.Path{path}); err != nil {
+			return err
+		}
+		added = &apiutil.AddPathResponse{UUID: id}
+		return nil
+	}, true)
+	return added, err
+}
+
+func blocksMACRestore(want *bgp.EVPNMacIPAdvertisementRoute, path *table.Path) bool {
+	got, ok := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	if !ok || got.ETag != want.ETag || !bytes.Equal(got.MacAddress, want.MacAddress) {
+		return false
+	}
+	if path.IsLocal() {
+		return got.String() == want.String()
+	}
+	return got.ESI.Type != want.ESI.Type || !bytes.Equal(got.ESI.Value, want.ESI.Value)
+}
+
 func (s *BgpServer) getRibInfo(addr string, family bgp.Family) (info *table.TableInfo, err error) {
 	err = s.mgmtOperation(func() error {
 		m := s.globalRib
