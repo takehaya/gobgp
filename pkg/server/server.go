@@ -4119,7 +4119,7 @@ type RestoreEVPNMacResponse struct {
 // restore. A separate ListEVPNMacPaths and AddPath would let a new peer
 // update take effect between the check and the local advertisement.
 func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*RestoreEVPNMacResponse, error) {
-	return s.restoreEVPNMacPath(p, nil)
+	return s.installEVPNMacPath(p, nil, restoreMAC)
 }
 
 // RestoreEVPNMacPathOnSegment is for producers which verified that the MAC
@@ -4131,10 +4131,26 @@ func (s *BgpServer) RestoreEVPNMacPathOnSegment(p *apiutil.Path, physicalESI [10
 	if physicalESI == [10]byte{} || physicalESI[0] > byte(bgp.ESI_AS) || esi.DecodeFromBytes(physicalESI[:]) != nil {
 		return nil, errors.New("invalid physical Ethernet segment identifier")
 	}
-	return s.restoreEVPNMacPath(p, &physicalESI)
+	return s.installEVPNMacPath(p, &physicalESI, restoreAttachedMAC)
 }
 
-func (s *BgpServer) restoreEVPNMacPath(p *apiutil.Path, physical *[10]byte) (*RestoreEVPNMacResponse, error) {
+// AddEVPNMacPathOnSegment originates a learned MAC on an all-active
+// segment, including a transition back to ESI zero. Unlike AddPath it
+// reuses a shared segment's sequence, raises a stale minimum and refuses
+// overflow. A nil result means the advertisement was not installed.
+func (s *BgpServer) AddEVPNMacPathOnSegment(p *apiutil.Path) (*RestoreEVPNMacResponse, error) {
+	return s.installEVPNMacPath(p, nil, originateAttachedMAC)
+}
+
+type macInstallMode uint8
+
+const (
+	restoreMAC macInstallMode = iota
+	restoreAttachedMAC
+	originateAttachedMAC
+)
+
+func (s *BgpServer) installEVPNMacPath(p *apiutil.Path, physical *[10]byte, mode macInstallMode) (*RestoreEVPNMacResponse, error) {
 	if p == nil || p.Family != bgp.RF_EVPN || p.Withdrawal || p.PeerASN != 0 || p.PeerAddress.IsValid() {
 		return nil, errors.New("expected a local EVPN advertisement")
 	}
@@ -4172,7 +4188,7 @@ func (s *BgpServer) restoreEVPNMacPath(p *apiutil.Path, physical *[10]byte) (*Re
 		}
 		path.SetUUID(id)
 		s.installLocalPaths([]*table.Path{path}, func(effective *table.Path) bool {
-			return prepareMACRestore(tbl, mac, effective, targets, physical != nil)
+			return prepareMACInstall(tbl, mac, effective, targets, mode)
 		})
 		if installed := s.uuidMap.get(id); installed != nil {
 			added = &RestoreEVPNMacResponse{UUID: id}
@@ -4187,7 +4203,7 @@ func (s *BgpServer) restoreEVPNMacPath(p *apiutil.Path, physical *[10]byte) (*Re
 
 // Import policy can reject the path or add another VPN. Check both the
 // producer's original targets and the effective ones before installation.
-func prepareMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, configured []bgp.ExtendedCommunityInterface, attached bool) bool {
+func prepareMACInstall(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, configured []bgp.ExtendedCommunityInterface, mode macInstallMode) bool {
 	if path.IsWithdraw {
 		return false
 	}
@@ -4199,22 +4215,31 @@ func prepareMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, p
 	var known []*table.Path
 	for _, rt := range append(targets, configured...) {
 		wire, err := rt.Serialize()
-		if err != nil || len(wire) != 8 {
+		if err == nil && len(wire) == 8 {
+			if seen[string(wire)] {
+				continue
+			}
+			seen[string(wire)] = true
+		} else if mode != restoreMAC {
 			return false
 		}
-		if seen[string(wire)] {
-			continue
-		}
-		seen[string(wire)] = true
 		for _, installed := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false) {
-			if blocksMACRestore(mac, installed, attached) {
+			if mode != originateAttachedMAC && blocksMACRestore(mac, installed, mode == restoreAttachedMAC) {
 				return false
 			}
 			known = append(known, installed)
 		}
 	}
-	raiseRestoreSequence(path, mac, known)
-	return true
+	if mode == restoreMAC {
+		// Preserve the ordinary API's minimum even for matching ESIs.
+		raiseMACSequence(path, getMacMobilityExtendedCommunity(mac.ETag, mac.MacAddress, known))
+		return true
+	}
+	minimum, ok := macMobilityMinimum(mac, known)
+	if ok {
+		raiseMACSequence(path, minimum)
+	}
+	return ok
 }
 
 func mobilityCommunity(path *table.Path) *bgp.MacMobilityExtended {
@@ -4226,15 +4251,56 @@ func mobilityCommunity(path *table.Path) *bgp.MacMobilityExtended {
 	return nil
 }
 
+// Reuse the highest sequence already advertised here or by a member of
+// the same nonzero segment. A tie must give the same result in any order.
+// An absent community on a shared segment stays absent.
+func macMobilityMinimum(want *bgp.EVPNMacIPAdvertisementRoute, paths []*table.Path) (*bgp.MacMobilityExtended, bool) {
+	var highest int64 = -2
+	var move, reuse bool
+	for _, path := range paths {
+		if path == nil || path.IsWithdraw {
+			continue
+		}
+		got, ok := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+		if !ok || got.ETag != want.ETag || !bytes.Equal(got.MacAddress, want.MacAddress) {
+			continue
+		}
+		seq := int64(-1)
+		if m := mobilityCommunity(path); m != nil {
+			seq = int64(m.Sequence)
+		}
+		if seq < highest {
+			continue
+		}
+		if seq > highest {
+			highest, move, reuse = seq, false, false
+		}
+		// The old local NLRI survives until replacement. Only a local
+		// sibling already on the new wire ESI can settle the move.
+		if path.IsLocal() {
+			reuse = reuse || table.WireESI(want.ESI) == table.WireESI(got.ESI)
+		} else if table.SameEthernetSegment(want.ESI, got.ESI) {
+			reuse = true
+		} else {
+			move = true
+		}
+	}
+	if move && !reuse {
+		if highest == math.MaxUint32 {
+			return nil, false
+		}
+		highest++
+	}
+	if highest < 0 {
+		return nil, true
+	}
+	return bgp.NewMacMobilityExtended(uint32(highest), false), true
+}
+
 // The producer may still carry a sequence from an earlier takeover. A
 // same-segment peer can advance it while the local path is suppressed.
-// Keep the ordinary AddPath minimum and any higher local sequence.
-func raiseRestoreSequence(path *table.Path, mac *bgp.EVPNMacIPAdvertisementRoute, known []*table.Path) {
-	if path.IsStickyMac() {
-		return
-	}
-	minimum := getMacMobilityExtendedCommunity(mac.ETag, mac.MacAddress, known)
-	if minimum == nil {
+func raiseMACSequence(path *table.Path, minimum *bgp.MacMobilityExtended) {
+	if minimum == nil || path.IsStickyMac() {
 		return
 	}
 	exts := slices.Clone(path.GetExtCommunities())

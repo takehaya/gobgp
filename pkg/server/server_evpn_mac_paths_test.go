@@ -378,6 +378,7 @@ func TestRestoreEVPNMacPathOnSegment(t *testing.T) {
 		sticky, allow bool
 	}{
 		{"both zero", zero, zero, 6, false, true},
+		{"shared", evpnESI1, evpnESI1, 6, false, true},
 		{"peer zero", evpnESI1, zero, 1, false, false},
 		{"local zero", zero, evpnESI1, 1, false, false},
 		{"other", evpnESI1, evpnESI2, 1, false, false},
@@ -395,7 +396,11 @@ func TestRestoreEVPNMacPathOnSegment(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.allow, r != nil)
 			if r != nil {
-				require.Equal(t, uint32(7), r.Sequence)
+				want := uint32(7)
+				if table.WireESI(tc.wire) != ([10]byte{}) {
+					want = 6
+				}
+				require.Equal(t, want, r.Sequence)
 				require.True(t, s.HasLocalPath(r.UUID))
 				again, err := s.RestoreEVPNMacPathOnSegment(local, id)
 				require.NoError(t, err)
@@ -403,4 +408,23 @@ func TestRestoreEVPNMacPathOnSegment(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEVPNMacMinimum(t *testing.T) {
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
+	source := &table.PeerInfo{Address: netip.MustParseAddr("10.0.0.2")}
+	none := newEVPNMacRoutePath(t, source, 2, evpnESI1, evpnMac, netip.Addr{}, []bgp.ExtendedCommunityInterface{rt}, false)
+	want := none.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	minimum, ok := macMobilityMinimum(want, []*table.Path{none})
+	require.True(t, ok)
+	require.Nil(t, minimum)
+	same := newEVPNMacPath(t, source, 2, evpnESI1, 9, false)
+	other := newEVPNMacPath(t, source, 3, evpnESI2, 9, false)
+	for _, paths := range [][]*table.Path{{same, other}, {other, same}, {other}} {
+		minimum, ok = macMobilityMinimum(want, paths)
+		require.True(t, ok)
+		require.Equal(t, uint32(11-len(paths)), minimum.Sequence)
+	}
+	_, ok = macMobilityMinimum(want, []*table.Path{newEVPNMacPath(t, source, 3, evpnESI2, math.MaxUint32, false)})
+	require.False(t, ok)
 }
