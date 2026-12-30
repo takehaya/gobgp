@@ -4119,6 +4119,22 @@ type RestoreEVPNMacResponse struct {
 // restore. A separate ListEVPNMacPaths and AddPath would let a new peer
 // update take effect between the check and the local advertisement.
 func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*RestoreEVPNMacResponse, error) {
+	return s.restoreEVPNMacPath(p, nil)
+}
+
+// RestoreEVPNMacPathOnSegment is for producers which verified that the MAC
+// is still local on an active all-active attachment. During migration its
+// advertised ESI may be zero. Only this operation permits another zero
+// advertisement to coexist with a restored one.
+func (s *BgpServer) RestoreEVPNMacPathOnSegment(p *apiutil.Path, physicalESI [10]byte) (*RestoreEVPNMacResponse, error) {
+	var esi bgp.EthernetSegmentIdentifier
+	if physicalESI == [10]byte{} || physicalESI[0] > byte(bgp.ESI_AS) || esi.DecodeFromBytes(physicalESI[:]) != nil {
+		return nil, errors.New("invalid physical Ethernet segment identifier")
+	}
+	return s.restoreEVPNMacPath(p, &physicalESI)
+}
+
+func (s *BgpServer) restoreEVPNMacPath(p *apiutil.Path, physical *[10]byte) (*RestoreEVPNMacResponse, error) {
 	if p == nil || p.Family != bgp.RF_EVPN || p.Withdrawal || p.PeerASN != 0 || p.PeerAddress.IsValid() {
 		return nil, errors.New("expected a local EVPN advertisement")
 	}
@@ -4129,6 +4145,9 @@ func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*RestoreEVPNMacResponse
 	mac, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
 	if !ok || mac == nil || len(mac.MacAddress) != 6 || mac.RD == nil {
 		return nil, errors.New("invalid EVPN MAC/IP advertisement")
+	}
+	if wire := table.WireESI(mac.ESI); physical != nil && wire != [10]byte{} && wire != *physical {
+		return nil, errors.New("advertised ESI differs from the local attachment")
 	}
 	path, err := apiutil2Path(p, false)
 	if err != nil {
@@ -4153,7 +4172,7 @@ func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*RestoreEVPNMacResponse
 		}
 		path.SetUUID(id)
 		s.installLocalPaths([]*table.Path{path}, func(effective *table.Path) bool {
-			return prepareMACRestore(tbl, mac, effective, targets)
+			return prepareMACRestore(tbl, mac, effective, targets, physical != nil)
 		})
 		if installed := s.uuidMap.get(id); installed != nil {
 			added = &RestoreEVPNMacResponse{UUID: id}
@@ -4168,7 +4187,7 @@ func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*RestoreEVPNMacResponse
 
 // Import policy can reject the path or add another VPN. Check both the
 // producer's original targets and the effective ones before installation.
-func prepareMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, configured []bgp.ExtendedCommunityInterface) bool {
+func prepareMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, configured []bgp.ExtendedCommunityInterface, attached bool) bool {
 	if path.IsWithdraw {
 		return false
 	}
@@ -4176,15 +4195,19 @@ func prepareMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, p
 	if len(targets) == 0 {
 		return false
 	}
-	for _, rt := range configured {
-		if !path.HasRouteTarget(rt) {
-			targets = append(targets, rt)
-		}
-	}
+	seen := make(map[string]bool)
 	var known []*table.Path
-	for _, rt := range targets {
+	for _, rt := range append(targets, configured...) {
+		wire, err := rt.Serialize()
+		if err != nil || len(wire) != 8 {
+			return false
+		}
+		if seen[string(wire)] {
+			continue
+		}
+		seen[string(wire)] = true
 		for _, installed := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false) {
-			if blocksMACRestore(mac, installed) {
+			if blocksMACRestore(mac, installed, attached) {
 				return false
 			}
 			known = append(known, installed)
@@ -4227,7 +4250,7 @@ func raiseRestoreSequence(path *table.Path, mac *bgp.EVPNMacIPAdvertisementRoute
 	path.SetExtCommunities([]bgp.ExtendedCommunityInterface{minimum}, false)
 }
 
-func blocksMACRestore(want *bgp.EVPNMacIPAdvertisementRoute, path *table.Path) bool {
+func blocksMACRestore(want *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, attached bool) bool {
 	got, ok := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
 	if !ok || got.ETag != want.ETag || !bytes.Equal(got.MacAddress, want.MacAddress) {
 		return false
@@ -4238,6 +4261,9 @@ func blocksMACRestore(want *bgp.EVPNMacIPAdvertisementRoute, path *table.Path) b
 	// No sequence can exceed this peer's. Retry when it changes or leaves.
 	if m := mobilityCommunity(path); m != nil && m.Sequence == math.MaxUint32 {
 		return true
+	}
+	if attached {
+		return path.IsStickyMac() || table.WireESI(got.ESI) != table.WireESI(want.ESI)
 	}
 	return !table.SameEthernetSegment(got.ESI, want.ESI)
 }

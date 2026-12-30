@@ -362,3 +362,45 @@ func TestRestoreEVPNMacMaxSequence(t *testing.T) {
 	require.Nil(t, r, "cannot advance beyond the largest sequence")
 	require.NoError(t, err)
 }
+
+func TestRestoreEVPNMacPathOnSegment(t *testing.T) {
+	var zero bgp.EthernetSegmentIdentifier
+	id := table.WireESI(evpnESI1)
+	s := startEVPNTestServer(t)
+	for _, bad := range [][10]byte{{}, {255}, {1, 9: 1}, table.WireESI(evpnESI2)} {
+		_, err := s.RestoreEVPNMacPathOnSegment(toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 5, false)), bad)
+		require.Error(t, err)
+	}
+	for _, tc := range []struct {
+		name          string
+		wire, remote  bgp.EthernetSegmentIdentifier
+		seq           uint32
+		sticky, allow bool
+	}{
+		{"both zero", zero, zero, 6, false, true},
+		{"peer zero", evpnESI1, zero, 1, false, false},
+		{"local zero", zero, evpnESI1, 1, false, false},
+		{"other", evpnESI1, evpnESI2, 1, false, false},
+		{"sticky", zero, zero, 0, true, false},
+		{"maximum", zero, zero, math.MaxUint32, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startEVPNTestServer(t)
+			peer := newEVPNTestPeer(t, s, "10.1.142.66")
+			rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
+			remote := newEVPNMacRoutePath(t, peer.peerInfo.Load(), 2, tc.remote, evpnMac, netip.MustParseAddr("192.0.2.9"), []bgp.ExtendedCommunityInterface{rt, bgp.NewMacMobilityExtended(tc.seq, tc.sticky)}, false)
+			s.propagateUpdate(peer, []*table.Path{remote})
+			local := toPathApiUtil(newEVPNMacPath(t, nil, 1, tc.wire, 5, false))
+			r, err := s.RestoreEVPNMacPathOnSegment(local, id)
+			require.NoError(t, err)
+			require.Equal(t, tc.allow, r != nil)
+			if r != nil {
+				require.Equal(t, uint32(7), r.Sequence)
+				require.True(t, s.HasLocalPath(r.UUID))
+				again, err := s.RestoreEVPNMacPathOnSegment(local, id)
+				require.NoError(t, err)
+				require.Nil(t, again)
+			}
+		})
+	}
+}
