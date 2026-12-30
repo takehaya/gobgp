@@ -11543,6 +11543,11 @@ type LsAddrPrefix struct {
 	Type   LsNLRIType
 	Length uint16
 	NLRI   LsNLRIInterface
+
+	// A BGP-LS destination is keyed by the entire wire NLRI. Keep both
+	// images only if the model loses information, such as descriptor
+	// order or the high bits of a topology ID.
+	wire, decoded []byte
 }
 
 func (l *LsAddrPrefix) Len(...*MarshallingOption) int {
@@ -11602,7 +11607,14 @@ func (l *LsAddrPrefix) decodeFromBytes(data []byte, options ...*MarshallingOptio
 		if len(data) < 4+int(l.Length) {
 			return malformedAttrListErr("Malformed BGP-LS NLRI: declared length exceeds available data")
 		}
-		return l.NLRI.DecodeFromBytes(data[4 : 4+int(l.Length)])
+		raw := data[:4+int(l.Length)]
+		if err := l.NLRI.DecodeFromBytes(raw[4:]); err != nil {
+			return err
+		}
+		l.wire, l.decoded = nil, nil
+		if encoded, err := l.Serialize(); err == nil && !bytes.Equal(encoded, raw) {
+			l.wire, l.decoded = bytes.Clone(raw), encoded
+		}
 	}
 
 	return nil
@@ -11623,6 +11635,9 @@ func (l *LsAddrPrefix) Serialize(options ...*MarshallingOption) ([]byte, error) 
 	binary.BigEndian.PutUint16(buf[2:4], uint16(len(ser)))
 	copy(buf[4:], ser)
 
+	if l.wire != nil && bytes.Equal(buf, l.decoded) {
+		return bytes.Clone(l.wire), nil
+	}
 	return buf, nil
 }
 

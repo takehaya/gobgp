@@ -9571,3 +9571,43 @@ func TestTunnelSubTLVConstructedLength(t *testing.T) {
 		assert.Equal(t, len(wire), size, "%T", sub)
 	}
 }
+
+func TestLsAddrPrefixRetainsWireIdentity(t *testing.T) {
+	local := []byte{1, 0, 0, 8, 2, 3, 0, 4, 10, 0, 0, 1}
+	remote := []byte{1, 1, 0, 8, 2, 3, 0, 4, 10, 0, 0, 2}
+	nodes := slices.Concat(local, remote)
+	for name, descriptors := range map[string][]byte{
+		"unknown before nodes": slices.Concat([]byte{0, 99, 0, 1, 42}, nodes),
+		"duplicate local":      slices.Concat(local, nodes),
+		"duplicate remote":     slices.Concat(nodes, remote),
+		"topology bits":        slices.Concat(nodes, []byte{1, 7, 0, 2, 0xf0, 1}),
+		"trailing bytes":       slices.Concat(nodes, []byte{1, 0, 0}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			wire := append([]byte{0, 2, 0, byte(9 + len(descriptors)), 3, 0, 0, 0, 0, 0, 0, 0, 42}, descriptors...)
+			input := bytes.Clone(wire)
+			n, err := NLRIFromSlice(RF_LS, input)
+			require.NoError(t, err)
+			input[12]++
+			got, err := n.Serialize()
+			require.NoError(t, err)
+			require.Equal(t, wire, got)
+			got[12]++
+			again, err := n.Serialize()
+			require.NoError(t, err)
+			require.Equal(t, wire, again)
+
+			// Editing a field must invalidate the original wire image.
+			p := n.(*LsAddrPrefix)
+			p.NLRI.(*LsLinkNLRI).Identifier++
+			edited, err := p.Serialize()
+			require.NoError(t, err)
+			require.Equal(t, byte(43), edited[12])
+			edited[12]--
+			require.NoError(t, p.decodeFromBytes(edited))
+			roundTrip, err := p.Serialize()
+			require.NoError(t, err)
+			require.Equal(t, edited, roundTrip)
+		})
+	}
+}
