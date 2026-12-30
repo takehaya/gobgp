@@ -429,6 +429,49 @@ func TestRoaClientCancelRetryWait(t *testing.T) {
 	})
 }
 
+func TestRoaClientStoppedWithReadyReceiver(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &roaClient{ctx: ctx, cancelfnc: cancel, eventCh: make(chan *roaEvent, 1)}
+	c.stop()
+	// Both cases of a single select would be ready on every attempt.
+	for range 64 {
+		if c.sendEvent(&roaEvent{EventType: roaConnected}) {
+			t.Fatal("stopped client handed off a connection")
+		}
+	}
+}
+
+func TestROAManagerReplacedClient(t *testing.T) {
+	const host = "192.0.2.1:323"
+	events := make(chan *roaEvent, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	old := &roaClient{host: host, ctx: ctx, cancelfnc: cancel, eventCh: events}
+	conn, cache := net.Pipe()
+	defer cache.Close()
+	defer conn.Close()
+	// The dial succeeded, but the server was deleted and added again
+	// before the manager handled the connection.
+	sent := old.sendEvent(&roaEvent{EventType: roaConnected, Src: host, conn: conn})
+	old.stop()
+	if !sent {
+		t.Fatal("live client did not pass its connection to the manager")
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	current := &roaClient{host: host, ctx: ctx, cancelfnc: cancel, eventCh: events}
+	defer current.stop()
+	m := &roaManager{clientMap: map[string]*roaClient{host: current}, logger: slog.Default()}
+	if err := cache.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleROAEvent(<-events)
+	if current.conn != nil {
+		t.Fatal("replacement inherited the previous client's connection")
+	}
+	if _, err := cache.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("read after replacement = %v, want EOF", err)
+	}
+}
+
 func TestRoaClientCancelEventSend(t *testing.T) {
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

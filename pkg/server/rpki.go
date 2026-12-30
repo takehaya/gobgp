@@ -54,7 +54,8 @@ type roaEvent struct {
 	Src       string
 	Data      []byte
 	conn      net.Conn
-	timerGen  uint64 // the lifetime timer that sent roaLifetimeout
+	client    *roaClient // session that sent the event
+	timerGen  uint64     // the lifetime timer that sent roaLifetimeout
 	timestamp time.Time
 }
 
@@ -165,6 +166,11 @@ func (c *roaClient) lifetimeout(gen uint64) {
 // the client is stopped, so that the reader of a deleted client does not wait
 // forever.
 func (c *roaClient) sendEvent(ev *roaEvent) bool {
+	// A ready receiver can win the select even after stop.
+	if c.ctx.Err() != nil {
+		return false
+	}
+	ev.client = c
 	select {
 	case c.eventCh <- ev:
 		return true
@@ -182,6 +188,14 @@ func (m *roaManager) HandleROAEvent(ev *roaEvent) {
 		m.logger.Error("Can't find ROA server configuration",
 			slog.String("Topic", "rpki"),
 			slog.Any("Key", ev.Src))
+		return
+	}
+	// The server may have been deleted and added again at the same
+	// address while the sender was waiting for the main loop.
+	if ev.client != nil && ev.client != client {
+		if ev.EventType == roaConnected {
+			ev.conn.Close()
+		}
 		return
 	}
 	switch ev.EventType {
@@ -522,14 +536,12 @@ func (c *roaClient) tryConnect() {
 			continue
 		}
 
-		select {
-		case c.eventCh <- &roaEvent{
+		if !c.sendEvent(&roaEvent{
 			EventType: roaConnected,
 			Src:       c.host,
 			conn:      conn,
 			timestamp: time.Now(),
-		}:
-		case <-c.ctx.Done():
+		}) {
 			conn.Close()
 		}
 		return
