@@ -1300,6 +1300,7 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 				fsm.bgpMessageStateUpdate(m.Header.Type, false)
 				return bgp.BGP_FSM_OPENSENT, newfsmStateReason(fsmNewConnection, nil, nil)
 			}
+			conn.Close()
 			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, []byte(err.Error()))
 		case result := <-fsm.outgoingConnCh:
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
@@ -1311,10 +1312,7 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 				fsm.outgoingConnMgr = newOutGoingConnManager(ctx, fsm, connectRetryDelay(minConnectRetryInterval))
 			} else {
 				fsm.bgpMessageStateUpdate(bgp.BGP_MSG_KEEPALIVE, false)
-				fsm.lock.Lock()
-				fsm.conn = result.conn
-				fsm.recvOpen = result.open
-				fsm.lock.Unlock()
+				fsm.useOutgoingConn(result)
 
 				// The manager that sent this connection has returned, but
 				// this function may have started a new one above, when it
@@ -1803,6 +1801,30 @@ func (fsm *fsm) handleOpen(fmsg *fsmMsg) (bgp.FSMState, *fsmStateReason, *bgp.BG
 	panic("handleOpen was called with invalid fsmMsg")
 }
 
+// Send the queued notification on peer removal. Only an established
+// session can have negotiated the Hard Reset procedure.
+func (fsm *fsm) closeDeconfigured(established bool) *bgp.BGPMessage {
+	select {
+	case m := <-fsm.deconfiguredNotification:
+		if established {
+			m, _ = fsm.sendEstablishedNotification(m)
+		} else {
+			_ = fsm.sendNotification(fsm.conn, m)
+		}
+		return m
+	default:
+		fsm.conn.Close()
+		return nil
+	}
+}
+
+func (fsm *fsm) useOutgoingConn(result outgoingConn) {
+	fsm.lock.Lock()
+	fsm.conn = result.conn
+	fsm.recvOpen = result.open
+	fsm.lock.Unlock()
+}
+
 func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
@@ -1830,7 +1852,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 	for {
 		select {
 		case <-ctx.Done():
-			fsm.conn.Close()
+			fsm.closeDeconfigured(false)
 			return -1, newfsmStateReason(fsmDying, nil, nil)
 		case conn, ok := <-fsm.connCh:
 			if !ok {
@@ -1857,10 +1879,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 			if outConn, ok := fsm.tryReceiveOutgoingConn(); ok {
 				// collision detected
 				if fsm.resolveCollision(m.Body.(*bgp.BGPOpen), fsm.conn, outConn.conn) {
-					fsm.conn = outConn.conn
-					fsm.lock.Lock()
-					fsm.recvOpen = outConn.open
-					fsm.lock.Unlock()
+					fsm.useOutgoingConn(outConn)
 				}
 			}
 
@@ -1905,10 +1924,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 			default:
 			}
 
-			fsm.lock.Lock()
-			fsm.conn = result.conn
-			fsm.recvOpen = result.open
-			fsm.lock.Unlock()
+			fsm.useOutgoingConn(result)
 
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
 			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -2029,7 +2045,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	for {
 		select {
 		case <-ctx.Done():
-			fsm.conn.Close()
+			fsm.closeDeconfigured(false)
 			return -1, newfsmStateReason(fsmDying, nil, nil)
 		case conn, ok := <-fsm.connCh:
 			if !ok {
@@ -2058,10 +2074,7 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			default:
 			}
 
-			fsm.lock.Lock()
-			fsm.conn = result.conn
-			fsm.recvOpen = result.open
-			fsm.lock.Unlock()
+			fsm.useOutgoingConn(result)
 
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
 			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -2438,14 +2451,7 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	for {
 		select {
 		case <-ctx.Done():
-			var m *bgp.BGPMessage
-			select {
-			case m = <-fsm.deconfiguredNotification:
-				m, _ = fsm.sendEstablishedNotification(m)
-			default:
-				// fsm.sendNotification closes the connection.
-				fsm.conn.Close()
-			}
+			m := fsm.closeDeconfigured(true)
 			return -1, newfsmStateReason(fsmDeConfigured, notificationBody(m), nil)
 		case m := <-fsm.notification:
 			m, _ = fsm.sendEstablishedNotification(m)
@@ -2652,7 +2658,14 @@ func (h *fsmHandler) loop(ctx context.Context, wg *sync.WaitGroup, oldState bgp.
 	default:
 	}
 	if fsm.conn != nil {
-		fsm.conn.Close()
+		// Cancellation can land between a successful handshake step
+		// and the next handler, including during the state callback.
+		switch nextState {
+		case bgp.BGP_FSM_OPENSENT, bgp.BGP_FSM_OPENCONFIRM, bgp.BGP_FSM_ESTABLISHED:
+			fsm.closeDeconfigured(oldState == bgp.BGP_FSM_ESTABLISHED)
+		default:
+			fsm.conn.Close()
+		}
 	}
 	close(fsm.connCh)
 	cleanInfiniteChannel(fsm.outgoingCh)

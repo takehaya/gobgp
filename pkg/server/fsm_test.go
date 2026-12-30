@@ -3252,3 +3252,95 @@ func TestConnectLoopWaitsInOpenConfirm(t *testing.T) {
 		c.Close()
 	}
 }
+
+func TestFSMHandlerActiveClosesFailedOpen(t *testing.T) {
+	local, remote := net.Pipe()
+	defer remote.Close()
+	p, h := makePeerAndHandler(local)
+	defer cleanPeerAndHandler(p, h)
+	p.fsm.gConf.Config.RouterId = netip.MustParseAddr("10.0.0.1")
+	p.fsm.outgoingConnMgr = &outgoingConnManager{ctx: t.Context()}
+	p.fsm.connCh <- local
+	// With no reader, the OPEN write times out.
+	state, reason := h.active(t.Context())
+	require.Equal(t, bgp.BGP_FSM_IDLE, state)
+	require.Equal(t, fsmWriteFailed, reason.Type)
+	require.ErrorIs(t, local.SetDeadline(time.Time{}), io.ErrClosedPipe)
+}
+
+// A deletion during the state callback stops the loop before the
+// OpenSent handler gets a chance to read the queued notification.
+func TestFSMDeconfiguredEnteringOpenSent(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	defer h.outgoing.Close()
+	p.fsm.gConf.Config.RouterId = netip.MustParseAddr("10.0.0.1")
+	p.fsm.state.Store(bgp.BGP_FSM_ACTIVE)
+	p.fsm.connCh <- m
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p.fsm.outgoingConnMgr = &outgoingConnManager{ctx: ctx}
+	h.callback = func(msg *fsmMsg) {
+		assert.Equal(t, bgp.BGP_FSM_OPENSENT, msg.MsgData)
+		p.fsm.deconfiguredNotification <- bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_PEER_DECONFIGURED, nil)
+		cancel()
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	h.loop(ctx, &wg, p.fsm.state.Load())
+	require.ErrorIs(t, m.SetDeadline(time.Time{}), io.ErrClosedPipe)
+	n := sentMessage(t, m, 1).Body.(*bgp.BGPNotification)
+	require.Equal(t, uint8(bgp.BGP_ERROR_CEASE), n.ErrorCode)
+	require.Equal(t, uint8(bgp.BGP_ERROR_SUB_PEER_DECONFIGURED), n.ErrorSubcode)
+}
+
+func TestFSMHandlerDeconfiguredBeforeEstablished(t *testing.T) {
+	for name, run := range map[string]func(*fsmHandler, context.Context) (bgp.FSMState, *fsmStateReason){
+		"opensent":    (*fsmHandler).opensent,
+		"openconfirm": (*fsmHandler).openconfirm,
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := NewMockConnection()
+			p, h := makePeerAndHandler(m)
+			defer cleanPeerAndHandler(p, h)
+			p.fsm.opensentHoldTime = 10
+			p.fsm.recvOpen = grOpen(t)
+			p.fsm.deconfiguredNotification <- bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_PEER_DECONFIGURED, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			state, _ := run(h, ctx)
+			require.Equal(t, bgp.FSMState(-1), state)
+			require.ErrorIs(t, m.SetDeadline(time.Time{}), io.ErrClosedPipe)
+			n := sentMessage(t, m, 0).Body.(*bgp.BGPNotification)
+			require.Equal(t, uint8(bgp.BGP_ERROR_CEASE), n.ErrorCode)
+			require.Equal(t, uint8(bgp.BGP_ERROR_SUB_PEER_DECONFIGURED), n.ErrorSubcode)
+		})
+	}
+}
+
+// A TCP-AO socket lookup can read the connection under fsm.lock while
+// the outgoing connection wins a collision in OpenSent.
+func TestFSMOutgoingConnCollision(t *testing.T) {
+	incoming := NewMockConnection()
+	defer incoming.Close()
+	outgoing := NewMockConnection()
+	p, h := makePeerAndHandler(incoming)
+	defer cleanPeerAndHandler(p, h)
+	open := grOpen(t)
+	done := make(chan struct{})
+	go func() {
+		p.fsm.useOutgoingConn(outgoingConn{conn: outgoing, open: open})
+		close(done)
+	}()
+	p.fsm.lock.Lock()
+	conn, msg := p.fsm.conn, p.fsm.recvOpen
+	p.fsm.lock.Unlock()
+	<-done
+	if conn == outgoing {
+		require.Same(t, open, msg)
+	} else {
+		require.Same(t, incoming, conn)
+		require.Nil(t, msg)
+	}
+	require.Same(t, outgoing, p.fsm.conn)
+}
