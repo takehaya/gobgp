@@ -1,0 +1,163 @@
+// Copyright (C) 2026 Nippon Telegraph and Telephone Corporation.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+// implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	api "github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/internal/pkg/table"
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
+	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
+)
+
+func newEVPNMacRoutePath(
+	t testing.TB,
+	source *table.PeerInfo,
+	rdAdmin uint16,
+	esi bgp.EthernetSegmentIdentifier,
+	mac string,
+	ip netip.Addr,
+	rts []bgp.ExtendedCommunityInterface,
+	isWithdraw bool,
+) *table.Path {
+	t.Helper()
+	nh := netip.MustParseAddr("10.0.0.1")
+	nlri, err := bgp.NewEVPNMacIPAdvertisementRoute(bgp.NewRouteDistinguisherTwoOctetAS(rdAdmin, 1), esi, 0, mac, ip, []uint32{100})
+	require.NoError(t, err)
+	mp, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_EVPN, []bgp.PathNLRI{{NLRI: nlri}}, nh)
+	require.NoError(t, err)
+	attrs := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		mp,
+		bgp.NewPathAttributeExtendedCommunities(rts),
+	}
+	return table.NewPath(bgp.RF_EVPN, source, bgp.PathNLRI{NLRI: nlri}, isWithdraw, attrs, time.Now(), false)
+}
+
+func TestListEVPNMacPaths(t *testing.T) {
+	s := startEVPNTestServer(t)
+	p1 := newEVPNTestPeer(t, s, "10.1.142.66")
+	p2 := newEVPNTestPeer(t, s, "10.1.142.67")
+
+	rt100 := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true)
+	rt200 := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 200, true)
+	rt900 := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 900, true)
+
+	const targetMAC, otherMAC = "02:01:00:00:00:01", "02:01:00:00:00:02"
+	hw, err := net.ParseMAC(targetMAC)
+	require.NoError(t, err)
+
+	// Matching MAC-only path on rt100 from p1, matching MAC+IP path on both
+	// rt100 and rt900 from p2, unrelated MAC on rt100, and same MAC in rt200.
+	s.propagateUpdate(p1, []*table.Path{
+		newEVPNMacRoutePath(t, p1.peerInfo.Load(), 1, evpnESI1, targetMAC, netip.Addr{}, []bgp.ExtendedCommunityInterface{rt100}, false),
+		newEVPNMacRoutePath(t, p1.peerInfo.Load(), 3, evpnESI1, otherMAC, netip.Addr{}, []bgp.ExtendedCommunityInterface{rt100}, false),
+	})
+	s.propagateUpdate(p2, []*table.Path{
+		newEVPNMacRoutePath(t, p2.peerInfo.Load(), 2, evpnESI2, targetMAC, netip.MustParseAddr("10.0.0.9"), []bgp.ExtendedCommunityInterface{rt100, rt900}, false),
+		newEVPNMacRoutePath(t, p2.peerInfo.Load(), 4, evpnESI3, targetMAC, netip.Addr{}, []bgp.ExtendedCommunityInterface{rt200}, false),
+	})
+
+	var got []*apiutil.Path
+	err = s.ListEVPNMacPaths([]bgp.ExtendedCommunityInterface{rt100, rt900}, hw, func(p *apiutil.Path) bool {
+		got = append(got, p)
+		return true
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2, "path carrying both queried RTs must be reported once")
+
+	stoppedAfterOne := 0
+	err = s.ListEVPNMacPaths([]bgp.ExtendedCommunityInterface{rt100, rt900}, hw, func(*apiutil.Path) bool {
+		stoppedAfterOne++
+		return false
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, stoppedAfterOne)
+
+	// Replacing p1's path onto rt200 removes it from rt100's MAC index bucket.
+	s.propagateUpdate(p1, []*table.Path{
+		newEVPNMacRoutePath(t, p1.peerInfo.Load(), 1, evpnESI1, targetMAC, netip.Addr{}, []bgp.ExtendedCommunityInterface{rt200}, false),
+	})
+	got = nil
+	err = s.ListEVPNMacPaths([]bgp.ExtendedCommunityInterface{rt100}, hw, func(p *apiutil.Path) bool {
+		got = append(got, p)
+		return true
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, p2.peerInfo.Load().Address, got[0].PeerAddress)
+
+	// Withdrawing p2's path empties rt100's result.
+	s.propagateUpdate(p2, []*table.Path{
+		newEVPNMacRoutePath(t, p2.peerInfo.Load(), 2, evpnESI2, targetMAC, netip.MustParseAddr("10.0.0.9"), []bgp.ExtendedCommunityInterface{rt100, rt900}, true),
+	})
+	got = nil
+	err = s.ListEVPNMacPaths([]bgp.ExtendedCommunityInterface{rt100, rt900}, hw, func(p *apiutil.Path) bool {
+		got = append(got, p)
+		return true
+	})
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+func TestListEVPNMacPathsUnstartedServer(t *testing.T) {
+	s := NewBgpServer()
+	go s.Serve()
+	t.Cleanup(func() { s.Stop() })
+
+	hw, err := net.ParseMAC("02:01:00:00:00:01")
+	require.NoError(t, err)
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true)
+	err = s.ListEVPNMacPaths([]bgp.ExtendedCommunityInterface{rt}, hw, func(*apiutil.Path) bool { return true })
+	require.Error(t, err)
+
+	ctx := context.Background()
+	require.NoError(t, s.StartBgp(ctx, &api.StartBgpRequest{
+		Global: &api.Global{Asn: 1111, RouterId: "1.1.1.1", ListenPort: -1},
+	}))
+	require.NoError(t, s.StopBgp(ctx, &api.StopBgpRequest{}))
+}
+
+func TestListEVPNMacPathsSharedDestination(t *testing.T) {
+	s := startEVPNTestServer(t)
+	p1 := newEVPNTestPeer(t, s, "10.1.142.66")
+	p2 := newEVPNTestPeer(t, s, "10.1.142.67")
+	a := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true)
+	b := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 200, true)
+	makePath := func(p *peer, rt bgp.ExtendedCommunityInterface, withdraw bool) *table.Path {
+		return newEVPNMacRoutePath(t, p.peerInfo.Load(), 1, evpnESI1, evpnMac, netip.Addr{}, []bgp.ExtendedCommunityInterface{rt}, withdraw)
+	}
+	s.propagateUpdate(p1, []*table.Path{makePath(p1, a, false)})
+	s.propagateUpdate(p2, []*table.Path{makePath(p2, b, false)})
+	hw, err := net.ParseMAC(evpnMac)
+	require.NoError(t, err)
+	var got []netip.Addr
+	err = s.ListEVPNMacPaths([]bgp.ExtendedCommunityInterface{nil, a, a}, hw, func(path *apiutil.Path) bool {
+		got = append(got, path.PeerAddress)
+		// The callback runs outside the server and table locks.
+		s.propagateUpdate(p1, []*table.Path{makePath(p1, a, true)})
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{p1.peerInfo.Load().Address}, got)
+}

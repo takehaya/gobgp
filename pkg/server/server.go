@@ -4049,6 +4049,52 @@ func (s *BgpServer) ListPath(r apiutil.ListPathRequest, fn func(prefix bgp.NLRI,
 	return err
 }
 
+// ListEVPNMacPaths calls fn for each EVPN MAC/IP Advertisement path in the
+// global RIB indexed under any of rts and mac, stopping when fn returns false.
+func (s *BgpServer) ListEVPNMacPaths(rts []bgp.ExtendedCommunityInterface, mac net.HardwareAddr, fn func(*apiutil.Path) bool) error {
+	var raw []*table.Path
+	err := s.mgmtOperation(func() error {
+		tbl, ok := s.globalRib.GetTable(bgp.RF_EVPN)
+		if !ok {
+			return fmt.Errorf("address family: %s not supported", bgp.RF_EVPN)
+		}
+		for _, rt := range rts {
+			if rt == nil {
+				continue
+			}
+			// The index matches destinations. Siblings may carry different RTs.
+			for _, path := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac, false) {
+				if path.HasRouteTarget(rt) {
+					raw = append(raw, path)
+				}
+			}
+		}
+		return nil
+	}, true)
+	if err != nil {
+		return err
+	}
+	seen := make(map[*table.Path]struct{}, len(raw))
+	for _, path := range raw {
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		nlri, ok := path.GetNlri().(*bgp.EVPNNLRI)
+		if !ok || nlri.RouteType != bgp.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT {
+			continue
+		}
+		r, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+		if !ok || !bytes.Equal(r.MacAddress, mac) {
+			continue
+		}
+		if !fn(toPathApiUtil(path)) {
+			break
+		}
+	}
+	return nil
+}
+
 func (s *BgpServer) getRibInfo(addr string, family bgp.Family) (info *table.TableInfo, err error) {
 	err = s.mgmtOperation(func() error {
 		m := s.globalRib

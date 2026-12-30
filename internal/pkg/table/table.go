@@ -997,6 +997,23 @@ func (t *Table) GetKnownPathListByRT(id string, as uint32, rt bgp.ExtendedCommun
 	return lists
 }
 
+// HasRouteTarget compares a path's route targets using the same wire
+// representation as the MAC index, including raw extended communities.
+func (p *Path) HasRouteTarget(rt bgp.ExtendedCommunityInterface) bool {
+	want, err := macRouteTargetKey(rt)
+	if err != nil {
+		return false
+	}
+	for _, ext := range p.GetExtCommunities() {
+		if isRouteTarget(ext) {
+			if key, err := macRouteTargetKey(ext); err == nil && key == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (t *Table) GetKnownPathListWithMac(id string, as uint32, rt bgp.ExtendedCommunityInterface, mac net.HardwareAddr, onlyBest bool) []*Path {
 	rtKey, err := macRouteTargetKey(rt)
 	if err != nil {
