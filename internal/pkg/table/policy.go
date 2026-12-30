@@ -1877,8 +1877,8 @@ func findExtSubtypeAnyIndex(indexes []*extSubtypeAnyIndex, st bgp.ExtendedCommun
 }
 
 // extCommunityMatchers is a compiled list of patterns. The ext-community
-// condition and the remove action share it. The action also checks
-// transitivity before removing a match.
+// condition and the remove action share it. Both consider only
+// transitive communities.
 type extCommunityMatchers struct {
 	matchers     []extCommunityMatcher
 	anyIndex     []*extSubtypeAnyIndex
@@ -1895,8 +1895,18 @@ func newExtCommunityMatchers(list []*regexp.Regexp, subtypes []bgp.ExtendedCommu
 	}
 }
 
+// A non-transitive community can share both the subtype and the
+// displayed value of the transitive one named by the policy.
+func isTransitiveType(x bgp.ExtendedCommunityInterface) bool {
+	typ, _ := x.GetTypes()
+	return typ < bgp.EC_TYPE_NON_TRANSITIVE_TWO_OCTET_AS_SPECIFIC
+}
+
 // matchAny reports whether at least one of the patterns matches x.
 func (ms *extCommunityMatchers) matchAny(x bgp.ExtendedCommunityInterface) bool {
+	if !isTransitiveType(x) {
+		return false
+	}
 	if !ms.needSlowScan {
 		// Every pattern is in the index, so no regexp evaluation is needed
 		// except for an IPv6 address specific community.
@@ -2522,7 +2532,7 @@ func (c *ExtCommunityCondition) Evaluate(path *Path, _ *PolicyOptions) bool {
 		result = false
 		for _, x := range es {
 			var xStr string
-			if m.matchesExtCommunity(x, &xStr) {
+			if isTransitiveType(x) && m.matchesExtCommunity(x, &xStr) {
 				result = true
 				break
 			}
@@ -3030,10 +3040,7 @@ func removeExtCommunities(path *Path, ms *extCommunityMatchers) {
 	comms := path.GetExtCommunities()
 	newComms := make([]bgp.ExtendedCommunityInterface, 0, len(comms))
 	for _, comm := range comms {
-		// A non-transitive community can share both the subtype and
-		// the displayed value of the transitive one being removed.
-		typ, _ := comm.GetTypes()
-		if typ >= bgp.EC_TYPE_NON_TRANSITIVE_TWO_OCTET_AS_SPECIFIC || !ms.matchAny(comm) {
+		if !ms.matchAny(comm) {
 			newComms = append(newComms, comm)
 		}
 	}

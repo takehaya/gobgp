@@ -3170,7 +3170,7 @@ func TestExtCommunityMatchersIPv6(t *testing.T) {
 }
 
 func TestExtCommunityConditionAndRemoveMatchers(t *testing.T) {
-	// Both matchers follow the regexp. Removal also checks transitivity.
+	// Both conditions and removal match only transitive communities.
 	comms := []bgp.ExtendedCommunityInterface{
 		bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, true),
 		bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 1000, true),
@@ -3223,7 +3223,8 @@ func TestExtCommunityConditionAndRemoveMatchers(t *testing.T) {
 			for _, comm := range comms {
 				want := false
 				for i, re := range set.list {
-					if subTypeEqual(comm, set.subtypeList[i]) && re.MatchString(comm.String()) {
+					typ, _ := comm.GetTypes()
+					if typ < 0x40 && subTypeEqual(comm, set.subtypeList[i]) && re.MatchString(comm.String()) {
 						want = true
 					}
 				}
@@ -3235,8 +3236,7 @@ func TestExtCommunityConditionAndRemoveMatchers(t *testing.T) {
 
 				path, err = action.Apply(path, nil)
 				require.NoError(t, err)
-				typ, _ := comm.GetTypes()
-				assert.Equal(t, want && typ < 0x40, len(path.GetExtCommunities()) == 0, "remove: %T %s", comm, comm)
+				assert.Equal(t, want, len(path.GetExtCommunities()) == 0, "remove: %T %s", comm, comm)
 			}
 		})
 	}
@@ -3545,11 +3545,10 @@ func TestExtCommunityConditionEvaluate(t *testing.T) {
 	assert.Equal(t, true, p1.Evaluate(path1, nil))
 	assert.Equal(t, true, p2.Evaluate(path1, nil))
 	assert.Equal(t, true, p3.Evaluate(path1, nil))
-	// The communities that p4, p5 and p6 match have the T bit set. The
-	// condition does not look at the T bit.
-	assert.Equal(t, true, p4.Evaluate(path1, nil))
-	assert.Equal(t, true, p5.Evaluate(path1, nil))
-	assert.Equal(t, true, p6.Evaluate(path1, nil))
+	// Only non-transitive communities have the values p4, p5 and p6 name.
+	assert.False(t, p4.Evaluate(path1, nil))
+	assert.False(t, p5.Evaluate(path1, nil))
+	assert.False(t, p6.Evaluate(path1, nil))
 	assert.Equal(t, true, p7.Evaluate(path1, nil))
 	assert.Equal(t, true, p8.Evaluate(path1, nil))
 	assert.Equal(t, true, p9.Evaluate(path1, nil))
@@ -3677,7 +3676,7 @@ func TestParseExtCommunityRegexpLiteral(t *testing.T) {
 
 func TestExtCommunityLinkBandwidthCondition(t *testing.T) {
 	// A received Link Bandwidth community is a LinkBandwidthExtended, not
-	// a TwoOctetAsSpecificExtended. Every lb: pattern must match it.
+	// a TwoOctetAsSpecificExtended. Check its transitive form separately.
 	newPath := func(ec bgp.ExtendedCommunityInterface) *Path {
 		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
 		attrs := []bgp.PathAttributeInterface{
@@ -3714,17 +3713,13 @@ func TestExtCommunityLinkBandwidthCondition(t *testing.T) {
 			require.NoError(t, err)
 			c.set = s
 			assert.Equal(t, tt.want, c.Evaluate(transitive, nil), "%s %s", tt.pattern, opt)
-			// The condition does not look at the T bit.
-			assert.Equal(t, tt.want, c.Evaluate(nonTransitive, nil), "%s %s", tt.pattern, opt)
+			assert.False(t, c.Evaluate(nonTransitive, nil), "%s %s", tt.pattern, opt)
 		}
 	}
 }
 
-func TestExtCommunityConditionIgnoresTransitivity(t *testing.T) {
-	// A pattern matches a community with the T bit set in the same way as
-	// one without it. The ANY and INVERT options use the index for a
-	// two-octet AS specific community, and ALL uses the matcher loop, so
-	// all three are checked.
+func TestExtCommunityConditionSkipsNonTransitive(t *testing.T) {
+	// ANY and INVERT can take the index while ALL uses the matcher loop.
 	newPath := func(ec bgp.ExtendedCommunityInterface) *Path {
 		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
 		attrs := []bgp.PathAttributeInterface{
@@ -3738,37 +3733,31 @@ func TestExtCommunityConditionIgnoresTransitivity(t *testing.T) {
 		name    string
 		pattern string
 		ec      bgp.ExtendedCommunityInterface
-		want    bool
 	}{
 		{
 			name:    "two-octet AS exact",
 			pattern: "rt:65001:100",
 			ec:      bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false),
-			want:    true,
 		},
 		{
 			name:    "two-octet AS regexp",
 			pattern: "rt:^65001:.*$",
 			ec:      bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false),
-			want:    true,
 		},
 		{
 			name:    "two-octet AS no match",
 			pattern: "rt:65001:200",
 			ec:      bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false),
-			want:    false,
 		},
 		{
 			name:    "four-octet AS",
 			pattern: "rt:4200000001:100",
 			ec:      bgp.NewFourOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 4200000001, 100, false),
-			want:    true,
 		},
 		{
 			name:    "ipv4 address",
 			pattern: "rt:10.0.0.1:100",
 			ec:      mustIPv4AddressSpecificExtended(t, "10.0.0.1", 100, false),
-			want:    true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3787,10 +3776,7 @@ func TestExtCommunityConditionIgnoresTransitivity(t *testing.T) {
 				})
 				require.NoError(t, err)
 				c.set = s
-				want := tt.want
-				if opt == oc.MATCH_SET_OPTIONS_TYPE_INVERT {
-					want = !want
-				}
+				want := opt == oc.MATCH_SET_OPTIONS_TYPE_INVERT
 				assert.Equal(t, want, c.Evaluate(path, nil), "%s", opt)
 			}
 		})
