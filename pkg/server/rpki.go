@@ -54,7 +54,7 @@ type roaEvent struct {
 	Src       string
 	Data      []byte
 	conn      net.Conn
-	client    *roaClient // session that sent the event
+	client    *roaClient // client that sent the event
 	timerGen  uint64     // the lifetime timer that sent roaLifetimeout
 	timestamp time.Time
 }
@@ -156,6 +156,7 @@ func (m *roaManager) ReceiveROA() chan *roaEvent {
 func (c *roaClient) lifetimeout(gen uint64) {
 	c.eventCh <- &roaEvent{
 		EventType: roaLifetimeout,
+		client:    c,
 		Src:       c.host,
 		timerGen:  gen,
 		timestamp: time.Now(),
@@ -180,21 +181,17 @@ func (c *roaClient) sendEvent(ev *roaEvent) bool {
 }
 
 func (m *roaManager) HandleROAEvent(ev *roaEvent) {
-	client, y := m.clientMap[ev.Src]
-	if !y {
+	// The server may have been deleted and added again at the same
+	// address. Even the lifetime timer generation can be reused.
+	client, ok := m.clientMap[ev.Src]
+	if !ok || ev.client != client {
 		if ev.EventType == roaConnected {
 			ev.conn.Close()
 		}
-		m.logger.Error("Can't find ROA server configuration",
-			slog.String("Topic", "rpki"),
-			slog.Any("Key", ev.Src))
-		return
-	}
-	// The server may have been deleted and added again at the same
-	// address while the sender was waiting for the main loop.
-	if ev.client != nil && ev.client != client {
-		if ev.EventType == roaConnected {
-			ev.conn.Close()
+		if !ok {
+			m.logger.Error("Can't find ROA server configuration",
+				slog.String("Topic", "rpki"),
+				slog.Any("Key", ev.Src))
 		}
 		return
 	}

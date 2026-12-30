@@ -224,7 +224,7 @@ func TestROAManagerEndOfDataStopsLifetimeTimer(t *testing.T) {
 			recv(rtr.NewRTREndOfData(1, serial))
 		}
 		disconnect := func() {
-			m.HandleROAEvent(&roaEvent{EventType: roaDisconnected, Src: serverKey})
+			m.HandleROAEvent(&roaEvent{EventType: roaDisconnected, Src: serverKey, client: client})
 		}
 		records := func() uint32 {
 			r, _ := rt.Info(bgp.RF_IPv4_UC)
@@ -296,7 +296,7 @@ func TestROAManagerLifetimeEventAfterEndOfData(t *testing.T) {
 			recv(rtr.NewRTREndOfData(1, serial))
 		}
 		disconnect := func() {
-			m.HandleROAEvent(&roaEvent{EventType: roaDisconnected, Src: serverKey})
+			m.HandleROAEvent(&roaEvent{EventType: roaDisconnected, Src: serverKey, client: client})
 		}
 		records := func() uint32 {
 			r, _ := rt.Info(bgp.RF_IPv4_UC)
@@ -326,6 +326,15 @@ func TestROAManagerLifetimeEventAfterEndOfData(t *testing.T) {
 		m.HandleROAEvent(<-eventCh)
 		if got := records(); got != 1 {
 			t.Fatalf("expected the event of an old timer to keep the ROA, got %d", got)
+		}
+
+		// A deleted client for this address can have the same timer
+		// generation as its replacement.
+		old := &roaClient{host: serverKey, eventCh: eventCh}
+		go old.lifetimeout(client.timerGen)
+		m.HandleROAEvent(<-eventCh)
+		if got := records(); got != 1 {
+			t.Fatalf("a deleted client's timer expired the current ROA, got %d", got)
 		}
 
 		// The event of the running timer still deletes the ROAs.
@@ -536,7 +545,7 @@ func TestROAManagerCacheNotReading(t *testing.T) {
 			table:     rt,
 			logger:    slog.Default(),
 		}
-		m.HandleROAEvent(&roaEvent{EventType: roaConnected, Src: serverKey, conn: conn})
+		m.HandleROAEvent(&roaEvent{EventType: roaConnected, Src: serverKey, client: client, conn: conn})
 
 		// The cache sends Cache Reset many times and reads nothing.
 		// net.Pipe has no buffer, so the writer is blocked on the first
@@ -612,7 +621,7 @@ func TestROAClientStopWhileWriteBlocked(t *testing.T) {
 			table:     table.NewROATable(slog.Default()),
 			logger:    slog.Default(),
 		}
-		m.HandleROAEvent(&roaEvent{EventType: roaConnected, Src: serverKey, conn: conn})
+		m.HandleROAEvent(&roaEvent{EventType: roaConnected, Src: serverKey, client: client, conn: conn})
 		// The writer is blocked on the Reset Query, and the reader waits
 		// for a PDU.
 		synctest.Wait()
@@ -722,7 +731,7 @@ func TestROAManagerSessionIDChanged(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				m.HandleROAEvent(&roaEvent{EventType: roaRTR, Src: serverKey, Data: data})
+				m.HandleROAEvent(&roaEvent{EventType: roaRTR, Src: serverKey, client: client, Data: data})
 			}
 			records := func() uint32 {
 				r, _ := rt.Info(bgp.RF_IPv4_UC)
@@ -795,7 +804,7 @@ func (c *roaTestClient) connect() {
 }
 
 func (c *roaTestClient) disconnect() {
-	c.m.HandleROAEvent(&roaEvent{EventType: roaDisconnected, Src: c.key})
+	c.m.HandleROAEvent(&roaEvent{EventType: roaDisconnected, Src: c.key, client: c.client})
 }
 
 func (c *roaTestClient) recv(msg rtr.RTRMessage) {
@@ -803,7 +812,7 @@ func (c *roaTestClient) recv(msg rtr.RTRMessage) {
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	c.m.HandleROAEvent(&roaEvent{EventType: roaRTR, Src: c.key, Data: data})
+	c.m.HandleROAEvent(&roaEvent{EventType: roaRTR, Src: c.key, client: c.client, Data: data})
 }
 
 func (c *roaTestClient) announce(prefix string) {
