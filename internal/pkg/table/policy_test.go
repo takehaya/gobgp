@@ -3027,10 +3027,7 @@ func TestExtCommunityActionSplitsByAttribute(t *testing.T) {
 	assert.Equal(t, "2001:db8::1:100", path.GetIP6ExtCommunities()[0].String())
 }
 
-func TestExtCommunityActionRemoveIgnoresTransitivity(t *testing.T) {
-	// Only the configured patterns decide what is removed. A
-	// non-transitive community is kept when no pattern matches it, and
-	// removed when one does.
+func TestExtCommunityActionRemoveKeepsNonTransitive(t *testing.T) {
 	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, true)
 	ntRT := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false)
 	soo := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_ORIGIN, 65001, 200, false)
@@ -3058,14 +3055,20 @@ func TestExtCommunityActionRemoveIgnoresTransitivity(t *testing.T) {
 		{
 			name:   "non-transitive route target",
 			remove: "rt:65001:100",
-			in:     []bgp.ExtendedCommunityInterface{ntRT, soo, other},
-			want:   []bgp.ExtendedCommunityInterface{soo, other},
+			in:     []bgp.ExtendedCommunityInterface{rt, ntRT, soo, other},
+			want:   []bgp.ExtendedCommunityInterface{ntRT, soo, other},
+		},
+		{
+			name:   "non-transitive route origin",
+			remove: "soo:.*",
+			in:     []bgp.ExtendedCommunityInterface{rt, soo},
+			want:   []bgp.ExtendedCommunityInterface{rt, soo},
 		},
 		{
 			name:   "non-transitive link bandwidth",
 			remove: "lb:65001:100",
 			in:     []bgp.ExtendedCommunityInterface{rt, lb},
-			want:   []bgp.ExtendedCommunityInterface{rt},
+			want:   []bgp.ExtendedCommunityInterface{rt, lb},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3166,9 +3169,8 @@ func TestExtCommunityMatchersIPv6(t *testing.T) {
 	}
 }
 
-func TestExtCommunityConditionAndRemoveMatchSame(t *testing.T) {
-	// The condition and the remove action must match the same communities as
-	// the plain regexp does, whichever matcher the pattern is compiled to.
+func TestExtCommunityConditionAndRemoveMatchers(t *testing.T) {
+	// Both matchers follow the regexp. Removal also checks transitivity.
 	comms := []bgp.ExtendedCommunityInterface{
 		bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, true),
 		bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 1000, true),
@@ -3233,7 +3235,8 @@ func TestExtCommunityConditionAndRemoveMatchSame(t *testing.T) {
 
 				path, err = action.Apply(path, nil)
 				require.NoError(t, err)
-				assert.Equal(t, want, len(path.GetExtCommunities()) == 0, "remove: %T %s", comm, comm)
+				typ, _ := comm.GetTypes()
+				assert.Equal(t, want && typ < 0x40, len(path.GetExtCommunities()) == 0, "remove: %T %s", comm, comm)
 			}
 		})
 	}

@@ -1877,8 +1877,8 @@ func findExtSubtypeAnyIndex(indexes []*extSubtypeAnyIndex, st bgp.ExtendedCommun
 }
 
 // extCommunityMatchers is a compiled list of patterns. The ext-community
-// condition and the remove action share it, so that both of them match the
-// same communities.
+// condition and the remove action share it. The action also checks
+// transitivity before removing a match.
 type extCommunityMatchers struct {
 	matchers     []extCommunityMatcher
 	anyIndex     []*extSubtypeAnyIndex
@@ -3030,7 +3030,10 @@ func removeExtCommunities(path *Path, ms *extCommunityMatchers) {
 	comms := path.GetExtCommunities()
 	newComms := make([]bgp.ExtendedCommunityInterface, 0, len(comms))
 	for _, comm := range comms {
-		if !ms.matchAny(comm) {
+		// A non-transitive community can share both the subtype and
+		// the displayed value of the transitive one being removed.
+		typ, _ := comm.GetTypes()
+		if typ >= bgp.EC_TYPE_NON_TRANSITIVE_TWO_OCTET_AS_SPECIFIC || !ms.matchAny(comm) {
 			newComms = append(newComms, comm)
 		}
 	}
