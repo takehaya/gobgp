@@ -6486,8 +6486,13 @@ func NewLsAttributeTLVs(lsAttr *LsAttribute) []LsTLVInterface {
 	if lsAttr.Link.SrAdjacencySID != nil {
 		tlvs = append(tlvs, NewLsTLVAdjacencySID(lsAttr.Link.SrAdjacencySID))
 	}
-	if lsAttr.Link.Srv6EndXSID != nil && len(lsAttr.Link.Srv6EndXSID.SIDs) > 0 {
-		tlvs = append(tlvs, NewLsTLVSrv6EndXSID(lsAttr.Link.Srv6EndXSID))
+	// The API groups SIDs with shared fields. RFC 9514 carries one per TLV.
+	if endX := lsAttr.Link.Srv6EndXSID; endX != nil {
+		for _, sid := range endX.SIDs {
+			one := *endX
+			one.SIDs = []netip.Addr{sid}
+			tlvs = append(tlvs, NewLsTLVSrv6EndXSID(&one))
+		}
 	}
 	for i := range lsAttr.Link.Srv6LanEndXSIDs {
 		tlvs = append(tlvs, NewLsTLVSrv6LanEndXSID(&lsAttr.Link.Srv6LanEndXSIDs[i]))
@@ -11911,7 +11916,14 @@ func (p *PathAttributeLs) Extract() *LsAttribute {
 			})
 
 		case *LsTLVSrv6EndXSID:
+			// The structured API has one set of shared fields. Keep the
+			// last TLV's fields and all SIDs in wire order.
+			var sids []netip.Addr
+			if prev := l.Link.Srv6EndXSID; prev != nil {
+				sids = prev.SIDs
+			}
 			l.Link.Srv6EndXSID = v.Extract()
+			l.Link.Srv6EndXSID.SIDs = append(sids, v.SIDs...)
 
 		case *LsTLVSrv6LanEndXSID:
 			l.Link.Srv6LanEndXSIDs = append(l.Link.Srv6LanEndXSIDs, *v.Extract())
@@ -12235,6 +12247,9 @@ func (p *PathAttributeLs) DecodeFromBytes(data []byte, options ...*MarshallingOp
 		p.TLVs = append(p.TLVs, tlv)
 	}
 
+	if len(tlvs) != 0 {
+		return malformedAttrListErr("truncated BGP-LS TLV header")
+	}
 	return nil
 }
 

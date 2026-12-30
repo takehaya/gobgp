@@ -1459,15 +1459,19 @@ func UnmarshalLsAttribute(a *api.LsAttribute) (*bgp.LsAttribute, error) {
 		}
 		var srv6EndXSID *bgp.LsSrv6EndXSID
 		if endX := a.Link.Srv6EndXSid; endX != nil {
-			if len(endX.Sids) != 1 {
-				return nil, fmt.Errorf("SRv6 End.X SID requires exactly one SID, got %d", len(endX.Sids))
+			if len(endX.Sids) == 0 {
+				return nil, fmt.Errorf("SRv6 End.X SID requires at least one SID")
 			}
-			sid, err := lsParseAddr("SRv6 End.X SID", endX.Sids[0])
-			if err != nil {
-				return nil, err
-			}
-			if !sid.Is6() {
-				return nil, fmt.Errorf("SRv6 End.X SID must be an IPv6 address: %q", endX.Sids[0])
+			sids := make([]netip.Addr, 0, len(endX.Sids))
+			for _, addr := range endX.Sids {
+				sid, err := lsParseAddr("SRv6 End.X SID", addr)
+				if err != nil {
+					return nil, err
+				}
+				if !sid.Is6() {
+					return nil, fmt.Errorf("SRv6 End.X SID must be an IPv6 address: %q", addr)
+				}
+				sids = append(sids, sid)
 			}
 			var srv6SIDStructure bgp.LsSrv6SIDStructure
 			if endX.Srv6SidStructure != nil {
@@ -1484,7 +1488,7 @@ func UnmarshalLsAttribute(a *api.LsAttribute) (*bgp.LsAttribute, error) {
 				Algorithm:        uint8(endX.Algorithm),
 				Weight:           uint8(endX.Weight),
 				Reserved:         uint8(endX.Reserved),
-				SIDs:             []netip.Addr{sid},
+				SIDs:             sids,
 				Srv6SIDStructure: srv6SIDStructure,
 			}
 		}

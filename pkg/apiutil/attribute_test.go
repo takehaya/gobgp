@@ -171,8 +171,8 @@ func TestLsAttributeEndXSIDValidation(t *testing.T) {
 		err  string
 	}{
 		{name: "omitted"},
-		{name: "no SIDs", endX: &api.LsSrv6EndXSID{}, err: "requires exactly one SID, got 0"},
-		{name: "multiple SIDs", endX: &api.LsSrv6EndXSID{Sids: []string{"2001:db8::1", "2001:db8::2"}}, err: "requires exactly one SID, got 2"},
+		{name: "no SIDs", endX: &api.LsSrv6EndXSID{}, err: "requires at least one SID"},
+		{name: "invalid second SID", endX: &api.LsSrv6EndXSID{Sids: []string{"2001:db8::1", "192.0.2.1"}}, err: "must be an IPv6 address"},
 		{name: "empty SID", endX: &api.LsSrv6EndXSID{Sids: []string{""}}, err: "must be an IPv6 address"},
 		{name: "malformed SID", endX: &api.LsSrv6EndXSID{Sids: []string{"invalid"}}, err: `invalid SRv6 End.X SID "invalid"`},
 		{name: "IPv4 SID", endX: &api.LsSrv6EndXSID{Sids: []string{"192.0.2.1"}}, err: "must be an IPv6 address"},
@@ -3356,5 +3356,49 @@ func Test_IP6ExtendedCommunitiesAttribute_FlowSpecRedirectToIP(t *testing.T) {
 		output, err := NewIP6ExtendedCommunitiesAttributeFromNative(n.(*bgp.PathAttributeIP6ExtendedCommunities))
 		assert.NoError(err)
 		assert.True(proto.Equal(input, output))
+	}
+}
+
+func TestLsEndXSIDRoundTrip(t *testing.T) {
+	endX := &api.LsSrv6EndXSID{
+		EndpointBehavior: 5, Flags: 128, Algorithm: 128, Weight: 17,
+		Sids:             []string{"2001:db8::1", "2001:db8::2"},
+		Srv6SidStructure: &api.LsSrv6SIDStructure{LocalBlock: 32, LocalNode: 16, LocalFunc: 16},
+	}
+	link := &api.LsAttributeLink{IgpMetric: 47, Srv6EndXSid: endX}
+	attr := &api.Attribute{Attr: &api.Attribute_Ls{Ls: &api.LsAttribute{Link: link}}}
+	native, err := UnmarshalAttribute(attr)
+	require.NoError(t, err)
+	wire, err := native.Serialize()
+	require.NoError(t, err)
+	decoded := new(bgp.PathAttributeLs)
+	require.NoError(t, decoded.DecodeFromBytes(wire))
+
+	var sids []string
+	for _, tlv := range decoded.TLVs {
+		x, ok := tlv.(*bgp.LsTLVSrv6EndXSID)
+		if !ok {
+			continue
+		}
+		require.Len(t, x.SIDs, 1)
+		sids = append(sids, x.SIDs[0].String())
+		require.Equal(t, endX.EndpointBehavior, uint32(x.EndpointBehavior))
+		require.Equal(t, endX.Flags, uint32(x.Flags))
+		require.Equal(t, endX.Algorithm, uint32(x.Algorithm))
+		require.Equal(t, endX.Weight, uint32(x.Weight))
+		require.Equal(t, endX.Srv6SidStructure.LocalBlock, uint32(x.Extract().Srv6SIDStructure.LocalBlock))
+	}
+	require.Equal(t, endX.Sids, sids)
+	out, err := NewLsAttributeFromNative(decoded)
+	require.NoError(t, err)
+	require.Equal(t, link.IgpMetric, out.Link.IgpMetric)
+	require.True(t, proto.Equal(endX, out.Link.Srv6EndXSid), "got %v", out.Link.Srv6EndXSid)
+}
+
+func TestLsEndXSIDInvalidAddress(t *testing.T) {
+	for _, sid := range []string{"bad", "192.0.2.1", "fe80::1%eth0"} {
+		link := &api.LsAttributeLink{Srv6EndXSid: &api.LsSrv6EndXSID{Sids: []string{sid}}}
+		_, err := UnmarshalLsAttribute(&api.LsAttribute{Link: link})
+		require.Error(t, err, sid)
 	}
 }
