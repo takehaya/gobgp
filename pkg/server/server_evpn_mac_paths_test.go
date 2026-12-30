@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"net"
 	"net/netip"
 	"testing"
@@ -298,8 +299,25 @@ func TestRestoreEVPNMacImportPolicy(t *testing.T) {
 	require.Nil(t, r, "competing path on the additional target")
 
 	s.propagateUpdate(p, []*table.Path{peerRoute(true)})
+	s.propagateUpdate(p, []*table.Path{newEVPNMacRoutePath(t, p.peerInfo.Load(), 3, evpnESI1, evpnMac, netip.Addr{},
+		[]bgp.ExtendedCommunityInterface{rt, bgp.NewMacMobilityExtended(7, false)}, false)})
 	r, err = s.RestoreEVPNMacPath(local)
 	require.NoError(t, err)
 	require.NotNil(t, r)
-	require.True(t, s.uuidMap.get(r.UUID).HasRouteTarget(rt))
+	require.Equal(t, uint32(8), r.Sequence)
+	restored := s.uuidMap.get(r.UUID)
+	require.True(t, restored.HasRouteTarget(rt))
+	mac, err := net.ParseMAC(evpnMac)
+	require.NoError(t, err)
+	require.Equal(t, uint32(8), getMacMobilityExtendedCommunity(0, mac, []*table.Path{restored}).Sequence)
+}
+
+func TestRestoreEVPNMacMaxSequence(t *testing.T) {
+	s := startEVPNTestServer(t)
+	p := newEVPNTestPeer(t, s, "10.1.142.66")
+	local := newEVPNMacPath(t, nil, 1, evpnESI1, 5, false)
+	s.propagateUpdate(p, []*table.Path{newEVPNMacPath(t, p.peerInfo.Load(), 2, evpnESI1, math.MaxUint32, false)})
+	r, err := s.RestoreEVPNMacPath(toPathApiUtil(local))
+	require.Nil(t, r, "cannot advance beyond the largest sequence")
+	require.NoError(t, err)
 }

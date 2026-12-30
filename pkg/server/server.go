@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -4105,12 +4106,19 @@ func (s *BgpServer) ListEVPNMacPaths(rts []bgp.ExtendedCommunityInterface, mac n
 	return nil
 }
 
+// RestoreEVPNMacResponse reports the sequence actually installed after
+// considering all targets, including any added by global import policy.
+type RestoreEVPNMacResponse struct {
+	UUID     uuid.UUID
+	Sequence uint32
+}
+
 // RestoreEVPNMacPath adds a missing local MAC/IP advertisement only if
 // no peer in the same MAC-VRF advertises the MAC on another segment.
 // A nil response without an error means the route no longer needs a
 // restore. A separate ListEVPNMacPaths and AddPath would let a new peer
 // update take effect between the check and the local advertisement.
-func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*apiutil.AddPathResponse, error) {
+func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*RestoreEVPNMacResponse, error) {
 	if p == nil || p.Family != bgp.RF_EVPN || p.Withdrawal || p.PeerASN != 0 || p.PeerAddress.IsValid() {
 		return nil, errors.New("expected a local EVPN advertisement")
 	}
@@ -4130,59 +4138,69 @@ func (s *BgpServer) RestoreEVPNMacPath(p *apiutil.Path) (*apiutil.AddPathRespons
 	if len(targets) == 0 {
 		return nil, errors.New("missing route target")
 	}
-	var added *apiutil.AddPathResponse
+	var added *RestoreEVPNMacResponse
 	err = s.mgmtOperation(func() error {
 		tbl, ok := s.globalRib.GetTable(bgp.RF_EVPN)
 		if !ok {
 			return fmt.Errorf("address family: %s not supported", bgp.RF_EVPN)
 		}
-		var known []*table.Path
-		for _, rt := range targets {
-			known = append(known, tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false)...)
-		}
-		for _, installed := range known {
-			if blocksMACRestore(mac, installed) {
-				return nil
-			}
-		}
 		if _, err := path.GetOrigin(); err != nil {
 			return err
 		}
-		raiseRestoreSequence(path, mac, known)
 		id, err := uuid.NewRandom()
 		if err != nil {
 			return err
 		}
 		path.SetUUID(id)
 		s.installLocalPaths([]*table.Path{path}, func(effective *table.Path) bool {
-			return allowImportedMACRestore(tbl, mac, path, effective)
+			return prepareMACRestore(tbl, mac, effective, targets)
 		})
-		if s.uuidMap.get(id) != nil {
-			added = &apiutil.AddPathResponse{UUID: id}
+		if installed := s.uuidMap.get(id); installed != nil {
+			added = &RestoreEVPNMacResponse{UUID: id}
+			if m := mobilityCommunity(installed); m != nil {
+				added.Sequence = m.Sequence
+			}
 		}
 		return nil
 	}, true)
 	return added, err
 }
 
-// Global import policy can reject the local proposal or add a target.
-// The configured targets were checked before the policy ran.
-func allowImportedMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, proposed, effective *table.Path) bool {
-	if effective.IsWithdraw {
+// Import policy can reject the path or add another VPN. Check both the
+// producer's original targets and the effective ones before installation.
+func prepareMACRestore(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, configured []bgp.ExtendedCommunityInterface) bool {
+	if path.IsWithdraw {
 		return false
 	}
-	targets := effective.GetRouteTargets()
-	for _, rt := range targets {
-		if proposed.HasRouteTarget(rt) {
-			continue
+	targets := path.GetRouteTargets()
+	if len(targets) == 0 {
+		return false
+	}
+	for _, rt := range configured {
+		if !path.HasRouteTarget(rt) {
+			targets = append(targets, rt)
 		}
+	}
+	var known []*table.Path
+	for _, rt := range targets {
 		for _, installed := range tbl.GetKnownPathListWithMac(table.GLOBAL_RIB_NAME, 0, rt, mac.MacAddress, false) {
 			if blocksMACRestore(mac, installed) {
 				return false
 			}
+			known = append(known, installed)
 		}
 	}
-	return len(targets) != 0
+	raiseRestoreSequence(path, mac, known)
+	return true
+}
+
+func mobilityCommunity(path *table.Path) *bgp.MacMobilityExtended {
+	for _, ec := range path.GetExtCommunities() {
+		if m, ok := ec.(*bgp.MacMobilityExtended); ok {
+			return m
+		}
+	}
+	return nil
 }
 
 // The producer may still carry a sequence from an earlier takeover. A
@@ -4216,6 +4234,10 @@ func blocksMACRestore(want *bgp.EVPNMacIPAdvertisementRoute, path *table.Path) b
 	}
 	if path.IsLocal() {
 		return got.String() == want.String()
+	}
+	// No sequence can exceed this peer's. Retry when it changes or leaves.
+	if m := mobilityCommunity(path); m != nil && m.Sequence == math.MaxUint32 {
+		return true
 	}
 	return got.ESI.Type != want.ESI.Type || !bytes.Equal(got.ESI.Value, want.ESI.Value)
 }
