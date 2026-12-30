@@ -14196,6 +14196,11 @@ func (p *PathAttributeMpUnreachNLRI) DecodeFromBytes(data []byte, options ...*Ma
 }
 
 func (p *PathAttributeMpUnreachNLRI) Serialize(options ...*MarshallingOption) ([]byte, error) {
+	// As in IsEndOfRib, an empty Value can mean the decoder skipped
+	// every withdrawal. Sending only AFI and SAFI would signal End-of-RIB.
+	if len(p.Value) == 0 && p.Length > 3 {
+		return nil, fmt.Errorf("cannot encode dropped MP_UNREACH_NLRI withdrawals as End-of-RIB")
+	}
 	buf := make([]byte, 3)
 	binary.BigEndian.PutUint16(buf, p.AFI)
 	buf[2] = p.SAFI
