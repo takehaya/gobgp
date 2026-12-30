@@ -797,6 +797,9 @@ var IntToAfiSafiTypeMap = map[int]AfiSafiType{
 }
 
 func (v AfiSafiType) Validate() error {
+	if _, ok := bgp.LookupOpaqueFamilyByName(string(v)); ok {
+		return nil
+	}
 	if _, ok := AfiSafiTypeToIntMap[v]; !ok {
 		return fmt.Errorf("invalid AfiSafiType: %s", v)
 	}

@@ -63,6 +63,8 @@ func addrPrefixOnlySerialize(nlri bgp.NLRI) []byte {
 		if serialized, err := T.Serialize(); err == nil {
 			return serialized
 		}
+	case *bgp.PluginOpaqueNLRI:
+		return T.RouteKey()
 	}
 	return []byte(nlri.String())
 }
@@ -123,6 +125,8 @@ func tableKey(nlri bgp.NLRI) addrPrefixKey {
 		} else {
 			h = fnv1a.AddString64(h, nlri.String())
 		}
+	case *bgp.PluginOpaqueNLRI:
+		h = fnv1a.AddString64(h, T.String())
 	default:
 		h = fnv1a.AddString64(h, nlri.String())
 	}
@@ -515,6 +519,9 @@ func isVPNFamily(rf bgp.Family) bool {
 		bgp.RF_FS_IPv4_VPN, bgp.RF_FS_IPv6_VPN,
 		bgp.RF_MUP_IPv4, bgp.RF_MUP_IPv6:
 		return true
+	}
+	if reg, ok := bgp.LookupOpaqueFamily(rf); ok {
+		return reg.IsVPN
 	}
 	return false
 }

@@ -545,6 +545,10 @@ def emit_enum(prefix, name, stmt, substmts, fd):
     print('}\n', file=fd)
 
     print('func (v %s) Validate() error {' % type_name, file=fd)
+    if type_name == 'AfiSafiType':
+        print('if _, ok := bgp.LookupOpaqueFamilyByName(string(v)); ok {', file=fd)
+        print('return nil', file=fd)
+        print('}', file=fd)
     print('if _, ok := %sToIntMap[v]; !ok {' % type_name, file=fd)
     print('return fmt.Errorf("invalid %s: %%s", v)' % type_name, file=fd)
     print('}', file=fd)
