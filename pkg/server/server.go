@@ -1733,8 +1733,7 @@ func (s *BgpServer) propagatePaths(peer *peer, pathList []*table.Path, replay bo
 		policyID = peer.importPolicyID
 	}
 
-	for _, received := range pathList {
-		path := received
+	for i, path := range pathList {
 		if vrf {
 			vrfObj, ok := rib.GetVrf(peerVrf)
 			if !ok {
@@ -1790,7 +1789,7 @@ func (s *BgpServer) propagatePaths(peer *peer, pathList []*table.Path, replay bo
 
 			dsts := rib.Update(path)
 			if replay {
-				received.RecordReplayID(path)
+				pathList[i].RecordReplayID(path)
 			}
 			if len(dsts) > 0 {
 				s.uuidMap.update(path, dsts)

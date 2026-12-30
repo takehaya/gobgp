@@ -7454,7 +7454,7 @@ func fuzzPrefixSIDRoundTrip(data []byte, tlvs ...PrefixSIDTLVInterface) {
 }
 
 func TestLsAttributeTruncatedHeader(t *testing.T) {
-	for trailing := 0; trailing < tlvHdrLen; trailing++ {
+	for trailing := range tlvHdrLen {
 		wire := []byte{0x80, 29, byte(6 + trailing), 4, 71, 0, 2, 0, 2}
 		var p PathAttributeLs
 		err := p.DecodeFromBytes(append(wire, make([]byte, trailing)...))

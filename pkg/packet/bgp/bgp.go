@@ -18444,7 +18444,7 @@ func (msg *BGPMessage) Serialize(options ...*MarshallingOption) ([]byte, error) 
 	length := msg.Header.Len
 	// A decoded UPDATE can shrink when re-encoded, e.g. when a MUP
 	// ISD carried the whole address. Keep the received header intact.
-	if length == 0 || (msg.Header.Type == BGP_MSG_UPDATE && int(length) != BGP_HEADER_LENGTH+len(b)) {
+	if length == 0 || msg.Header.Type == BGP_MSG_UPDATE && int(length) != BGP_HEADER_LENGTH+len(b) {
 		// RFC 8654 Section 4 + Section 6: with the BGP Extended
 		// Message Capability negotiated the cap rises to 65535 for
 		// UPDATE, NOTIFICATION and ROUTE-REFRESH; OPEN and KEEPALIVE
