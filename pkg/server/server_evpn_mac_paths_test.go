@@ -874,3 +874,64 @@ func TestEVPNMACScopeWinner(t *testing.T) {
 	require.Equal(t, published, r.UUID)
 	require.Equal(t, uint32(5), r.Sequence)
 }
+
+func TestEVPNMACScopeBatchError(t *testing.T) {
+	s := startEVPNTestServer(t)
+	peer := newEVPNTestPeer(t, s, "10.1.142.66")
+	s.propagateUpdate(peer, []*table.Path{newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI2, 7, false)})
+	low := newEVPNMacPath(t, nil, 1, evpnESI1, 5, false)
+	valid := newEVPNMacPath(t, nil, 3, evpnESI1, 8, false)
+	for _, p := range []*table.Path{low, valid} {
+		require.NoError(t, p.SetMACScope(mobilityScope(t, 1).L2RTs))
+	}
+	err := s.addPathStream(context.Background(), "", []*table.Path{low, valid})
+	require.ErrorContains(t, err, "invalid MAC mobility sequence")
+	tbl, _ := s.globalRib.GetTable(bgp.RF_EVPN)
+	require.Nil(t, tbl.GetDestination(low.GetNlri()))
+	require.NotNil(t, tbl.GetDestination(valid.GetNlri()))
+}
+
+func TestEVPNMACScopeConfiguredTargets(t *testing.T) {
+	s := startEVPNTestServer(t)
+	tbl, _ := s.globalRib.GetTable(bgp.RF_EVPN)
+	path := newEVPNMacPath(t, nil, 1, evpnESI1, 5, false)
+	require.NoError(t, path.SetMACScope(mobilityScope(t, 1, 2).L2RTs))
+	mac := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	configured := []bgp.ExtendedCommunityInterface{mobilityRT(1), mobilityRT(2)}
+	require.True(t, prepareMACInstall(tbl, mac, path, configured, restoreMAC))
+	require.Equal(t, []bgp.ExtendedCommunityInterface{mobilityRT(1), mobilityRT(2)}, configured)
+}
+
+func TestEVPNMACScopeZebraRefresh(t *testing.T) {
+	s := startEVPNTestServer(t)
+	peer := newEVPNTestPeer(t, s, "10.1.142.66")
+	local := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 5, false))
+	local.MACScope = mobilityScope(t, 1)
+	a, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{local}})
+	require.NoError(t, err)
+	id := a[0].UUID
+	installed := s.uuidMap.get(id)
+	require.NotNil(t, installed)
+	cache := nexthopStateCache{installed.GetNexthop(): 15}
+	refresh := func() error {
+		return s.updatePath("", cache.applyToPathList([]*table.Path{installed}))
+	}
+	// The local path survives a sequence advance on its own segment.
+	remote := newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI1, 7, false)
+	s.propagateUpdate(peer, []*table.Path{remote})
+	require.ErrorContains(t, refresh(), "invalid MAC mobility sequence")
+	require.Same(t, installed, s.uuidMap.get(id))
+	s.propagateUpdate(peer, []*table.Path{remote.Clone(true)})
+	require.NoError(t, refresh())
+	med, err := s.uuidMap.get(id).GetMed()
+	require.NoError(t, err)
+	require.Equal(t, uint32(15), med)
+
+	// A delayed metric change cannot recreate a path that moved away,
+	// even if the peer has since withdrawn its route.
+	move := newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI2, 7, false)
+	s.propagateUpdate(peer, []*table.Path{move, move.Clone(true)})
+	require.False(t, s.HasLocalPath(id))
+	require.NoError(t, refresh())
+	require.False(t, s.HasLocalPath(id))
+}

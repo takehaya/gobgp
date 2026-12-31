@@ -3254,34 +3254,55 @@ func (s *BgpServer) addPathList(vrfId string, pathList []*table.Path) error {
 	if err := s.fixupApiPath(vrfId, pathList); err != nil {
 		return err
 	}
-	// The import result, mobility check, table update and UUID publication
-	// must all see the same ordering with respect to a peer moving the MAC.
-	var seqErr error
-	s.installLocalPaths(pathList, func(path *table.Path) bool {
-		if !path.HasMACScope() || path.IsWithdraw || path.IsStickyMac() {
-			return true
-		}
-		tbl, ok := s.globalRib.GetTable(bgp.RF_EVPN)
-		if !ok {
-			seqErr = fmt.Errorf("address family: %s not supported", bgp.RF_EVPN)
-			return false
-		}
-		mac := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
-		seqErr = fixupMACSequence(path, mac, tbl.MACMobilityPaths(path, path.GetRouteTargets()))
-		return seqErr == nil
-	})
-	return seqErr
+	s.applyCachedNexthops(pathList)
+	return s.propagateLocalPaths(pathList, false)
 }
 
-func (s *BgpServer) installLocalPaths(pathList []*table.Path, accept func(*table.Path) bool) {
-	if s.zclient != nil {
-		s.zclient.cacheLock.Lock()
-		for _, path := range pathList {
-			s.zclient.nexthopCache[nexthopVrfID(path)].applyToNewPathList([]*table.Path{path})
-		}
-		s.zclient.cacheLock.Unlock()
+func (s *BgpServer) applyCachedNexthops(paths []*table.Path) {
+	if s.zclient == nil {
+		return
 	}
-	s.propagatePaths(nil, pathList, false, accept)
+	s.zclient.cacheLock.Lock()
+	defer s.zclient.cacheLock.Unlock()
+	for _, path := range paths {
+		s.zclient.nexthopCache[nexthopVrfID(path)].applyToNewPathList([]*table.Path{path})
+	}
+}
+
+// A zebra metric refresh already has the nexthop state. Like an add, it
+// passes through import policy, which can change the active MAC-VRF RTs.
+// Check each effective path under its MAC lock and retain the first error
+// while allowing later valid paths in the batch to proceed.
+func (s *BgpServer) propagateLocalPaths(paths []*table.Path, refresh bool) error {
+	var firstErr error
+	s.propagatePaths(nil, paths, false, func(path *table.Path) bool {
+		if !path.HasMACScope() {
+			return true
+		}
+		// A queued nexthop change must not revive or withdraw a path
+		// whose original advertisement has already gone away.
+		if id := path.UUID(); refresh && id != nil && !s.HasLocalPath(*id) {
+			return false
+		}
+		if path.IsWithdraw || path.IsStickyMac() {
+			return true
+		}
+		err := s.checkScopedMACSequence(path)
+		if firstErr == nil {
+			firstErr = err
+		}
+		return err == nil
+	})
+	return firstErr
+}
+
+func (s *BgpServer) checkScopedMACSequence(path *table.Path) error {
+	tbl, ok := s.globalRib.GetTable(bgp.RF_EVPN)
+	if !ok {
+		return fmt.Errorf("address family: %s not supported", bgp.RF_EVPN)
+	}
+	mac := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	return fixupMACSequence(path, mac, tbl.MACMobilityPaths(path, path.GetRouteTargets()))
 }
 
 func (s *BgpServer) addPathStream(ctx context.Context, vrfId string, pathList []*table.Path) error {
@@ -3515,8 +3536,7 @@ func (s *BgpServer) updatePath(vrfId string, pathList []*table.Path) error {
 		if err := s.fixupApiPath(vrfId, pathList); err != nil {
 			return err
 		}
-		s.propagateUpdate(nil, pathList)
-		return nil
+		return s.propagateLocalPaths(pathList, true)
 	}, true)
 	return err
 }
@@ -4235,13 +4255,15 @@ func (s *BgpServer) installEVPNMacPath(p *apiutil.Path, physical *[10]byte, mode
 		}
 		path.SetUUID(id)
 		var installed *table.Path
-		s.installLocalPaths([]*table.Path{path}, func(effective *table.Path) bool {
+		paths := []*table.Path{path}
+		s.applyCachedNexthops(paths)
+		s.propagatePaths(nil, paths, false, func(effective *table.Path) bool {
 			if !prepareMACInstall(tbl, mac, effective, targets, mode) {
 				return false
 			}
 			// This advertisement will commit before the bucket is released.
 			// Record the winner here. A subsequent peer update can remove
-			// its UUID as soon as installLocalPaths releases the bucket.
+			// its UUID as soon as propagatePaths releases the bucket.
 			installed = effective
 			return true
 		})
@@ -4282,7 +4304,7 @@ func prepareMACInstall(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, p
 			}
 			// An L2 RT removed by policy can still veto a restore, but
 			// only the effective L2 targets set the sequence.
-			removed := slices.DeleteFunc(configured, path.HasRouteTarget)
+			removed := slices.DeleteFunc(slices.Clone(configured), path.HasRouteTarget)
 			if slices.ContainsFunc(known, blocks) || slices.ContainsFunc(tbl.MACMobilityPaths(path, removed), blocks) {
 				return false
 			}
