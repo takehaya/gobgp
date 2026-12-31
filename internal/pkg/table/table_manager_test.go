@@ -3082,3 +3082,65 @@ func TestMACScopeWithdrawal(t *testing.T) {
 		})
 	}
 }
+
+func TestMACScopeTypeOctet(t *testing.T) {
+	// The AS-specific and IPv4-specific targets differ only in octet 0.
+	l2 := macScopeTarget(150)
+	l3, err := bgp.NewIPv4AddressSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, netip.MustParseAddr("252.0.0.0"), 150, true)
+	require.NoError(t, err)
+	a, err := l2.Serialize()
+	require.NoError(t, err)
+	b, err := l3.Serialize()
+	require.NoError(t, err)
+	require.Equal(t, a[1:], b[1:])
+	require.NotEqual(t, a[0], b[0])
+
+	m := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+	local := macIndexTestPath(t, nil, 1, 0, l2, l3)
+	setTestMACScope(t, local, 150)
+	m.Update(local)
+	tbl, _ := m.GetTable(bgp.RF_EVPN)
+	move := func(rt bgp.ExtendedCommunityInterface) {
+		p := macIndexTestPath(t, &PeerInfo{Address: netip.MustParseAddr("192.0.2.2")}, 2, 0, rt, bgp.NewMacMobilityExtended(7, false))
+		p.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).ESI.Value = []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		m.Update(p)
+	}
+	move(l3)
+	require.NotNil(t, tbl.GetDestination(local.GetNlri()))
+	move(l2)
+	require.Nil(t, tbl.GetDestination(local.GetNlri()))
+}
+
+// The index selects a destination. Only the sibling carrying the target
+// can move, even if both local paths use the same source and path ID.
+func TestMACMobilitySiblingTargets(t *testing.T) {
+	rt := func(n uint32) bgp.ExtendedCommunityInterface {
+		return bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, n, true)
+	}
+	for _, tc := range []struct {
+		name    string
+		targets []bgp.ExtendedCommunityInterface
+	}{
+		{"single", []bgp.ExtendedCommunityInterface{rt(1)}},
+		{"duplicate", []bgp.ExtendedCommunityInterface{rt(1), rt(1)}},
+		{"two shared", []bgp.ExtendedCommunityInterface{rt(1), rt(2)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+			moving := macIndexTestPath(t, nil, 1, 0, rt(1), rt(2))
+			staying := macIndexTestPath(t, nil, 1, 0, rt(3))
+			for _, p := range []*Path{moving, staying} {
+				p.OriginInfo().noImplicitWithdraw = true
+				m.Update(p)
+			}
+			tbl, _ := m.GetTable(bgp.RF_EVPN)
+			require.Len(t, tbl.GetDestination(moving.GetNlri()).GetKnownPathList(GLOBAL_RIB_NAME, 0), 2)
+			peer := macIndexTestPath(t, &PeerInfo{Address: netip.MustParseAddr("192.0.2.2")}, 2, 0, append(tc.targets, bgp.NewMacMobilityExtended(7, false))...)
+			peer.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).ESI.Value = []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}
+			m.Update(peer)
+			dst := tbl.GetDestination(staying.GetNlri())
+			require.NotNil(t, dst)
+			require.Equal(t, []*Path{staying}, dst.GetKnownPathList(GLOBAL_RIB_NAME, 0))
+		})
+	}
+}

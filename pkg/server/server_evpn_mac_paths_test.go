@@ -808,3 +808,69 @@ func TestEVPNMACScopeVRF(t *testing.T) {
 	require.True(t, path.HasRouteTarget(mobilityRT(900)))
 	require.Equal(t, uint32(8), mobilityCommunity(path).Sequence)
 }
+
+// A withdrawal submitted through AddPath runs the post-import callback.
+// It must not have to exceed the sequence of a same-segment peer.
+func TestEVPNMACScopeWithdraw(t *testing.T) {
+	s := startEVPNTestServer(t)
+	peer := newEVPNTestPeer(t, s, "10.1.142.66")
+	local := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 5, false))
+	local.MACScope = mobilityScope(t, 1)
+	req := apiutil.AddPathRequest{Paths: []*apiutil.Path{local}}
+	a, err := s.AddPath(req)
+	require.NoError(t, err)
+	s.propagateUpdate(peer, []*table.Path{newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI1, 7, false)})
+	require.True(t, s.HasLocalPath(a[0].UUID))
+	local.Withdrawal = true
+	_, err = s.AddPath(req)
+	require.NoError(t, err)
+	require.False(t, s.HasLocalPath(a[0].UUID))
+}
+
+func TestEVPNMACScopeRemovedMinimum(t *testing.T) {
+	s := startEVPNTestServer(t)
+	peer := newEVPNTestPeer(t, s, "10.1.142.66")
+	// The peer on the removed target shares our segment. It cannot
+	// veto the restore and its sequence must not raise ours.
+	s.propagateUpdate(peer, []*table.Path{newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI1, 41, false)})
+	tbl, _ := s.globalRib.GetTable(bgp.RF_EVPN)
+	path := newEVPNMacRoutePath(t, nil, 1, evpnESI1, evpnMac, netip.Addr{},
+		[]bgp.ExtendedCommunityInterface{mobilityRT(2), bgp.NewMacMobilityExtended(5, false)}, false)
+	require.NoError(t, path.SetMACScope(mobilityScope(t, 1, 2).L2RTs))
+	mac := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	require.True(t, prepareMACInstall(tbl, mac, path, []bgp.ExtendedCommunityInterface{mobilityRT(1)}, restoreMAC))
+	require.Equal(t, uint32(5), mobilityCommunity(path).Sequence)
+}
+
+func TestEVPNMACScopeWinner(t *testing.T) {
+	s := startEVPNTestServer(t)
+	peer := newEVPNTestPeer(t, s, "10.1.142.66")
+	move := newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI2, 7, false)
+	local := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 5, false))
+	local.MACScope = mobilityScope(t, 1)
+	w, err := s.watch(WatchBestPath(false))
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+	var published uuid.UUID
+	s.watcherMu.Lock()
+	w.filters[watchEventTypeBestPath] = func(ev watchEvent) bool {
+		// Model the next bucket owner's RIB and UUID updates synchronously
+		// after publication, so a late UUID lookup always misses. The
+		// concurrent ordering itself is covered by TestEVPNMACScopeRestoreOrder.
+		for _, p := range ev.(*watchEventBestPath).PathList {
+			if p.IsLocal() && !p.IsWithdraw && p.UUID() != nil {
+				published = *p.UUID()
+				s.uuidMap.update(move, s.globalRib.Update(move))
+			}
+		}
+		return false
+	}
+	s.watcherMu.Unlock()
+	r, err := s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.NotEqual(t, uuid.Nil, published)
+	require.False(t, s.HasLocalPath(published))
+	require.NotNil(t, r)
+	require.Equal(t, published, r.UUID)
+	require.Equal(t, uint32(5), r.Sequence)
+}

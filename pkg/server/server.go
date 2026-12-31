@@ -4155,6 +4155,9 @@ func (s *BgpServer) ListEVPNMacPaths(rts []bgp.ExtendedCommunityInterface, mac n
 
 // RestoreEVPNMacResponse reports the sequence installed after import.
 // With MACScope only the declared MAC-VRF targets set the minimum.
+// A scoped call reports the path accepted under the MAC lock. A peer
+// move may already have withdrawn it by the time the call returns.
+// Call HasLocalPath with the UUID to check whether it is still installed.
 type RestoreEVPNMacResponse struct {
 	UUID     uuid.UUID
 	Sequence uint32
