@@ -3291,7 +3291,7 @@ func (s *BgpServer) addPathStream(ctx context.Context, vrfId string, pathList []
 	return err
 }
 
-func localEVPNMac(p *apiutil.Path) (*bgp.EVPNMacIPAdvertisementRoute, error) {
+func localEVPNMac(p *apiutil.Path, isVRFTable bool) (*bgp.EVPNMacIPAdvertisementRoute, error) {
 	if p == nil || p.Family != bgp.RF_EVPN || p.PeerASN != 0 || p.PeerAddress.IsValid() {
 		return nil, errors.New("expected a local EVPN advertisement")
 	}
@@ -3300,7 +3300,7 @@ func localEVPNMac(p *apiutil.Path) (*bgp.EVPNMacIPAdvertisementRoute, error) {
 		return nil, errors.New("expected an EVPN MAC/IP advertisement")
 	}
 	mac, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
-	if !ok || mac == nil || len(mac.MacAddress) != 6 || mac.RD == nil {
+	if !ok || mac == nil || len(mac.MacAddress) != 6 || mac.RD == nil && !isVRFTable {
 		return nil, errors.New("invalid EVPN MAC/IP advertisement")
 	}
 	return mac, nil
@@ -3308,7 +3308,7 @@ func localEVPNMac(p *apiutil.Path) (*bgp.EVPNMacIPAdvertisementRoute, error) {
 
 func apiutil2Path(path *apiutil.Path, isVRFTable bool, isWithdraw ...bool) (*table.Path, error) {
 	if path.MACScope != nil {
-		if _, err := localEVPNMac(path); err != nil {
+		if _, err := localEVPNMac(path, isVRFTable); err != nil {
 			return nil, err
 		}
 	}
@@ -4202,7 +4202,7 @@ func (s *BgpServer) installEVPNMacPath(p *apiutil.Path, physical *[10]byte, mode
 	if p == nil || p.Withdrawal {
 		return nil, errors.New("expected a local EVPN advertisement")
 	}
-	mac, err := localEVPNMac(p)
+	mac, err := localEVPNMac(p, false)
 	if err != nil {
 		return nil, err
 	}

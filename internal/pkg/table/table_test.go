@@ -1601,3 +1601,19 @@ func TestMACScopeIndexChurn(t *testing.T) {
 		require.Empty(t, tbl.macIndex.mp)
 	}
 }
+
+// A native caller can supply an RT2 NLRI with a different family.
+// Such a path never participates in EVPN mobility.
+func TestMACScopeNonEVPNTable(t *testing.T) {
+	p := macIndexTestPath(t, nil, 1, 0, macScopeTarget(1))
+	p.family = bgp.RF_IPv4_UC
+	for _, snapshot := range []bool{false, true} {
+		tbl := NewTable(logger, p.GetFamily())
+		if snapshot {
+			tbl.setDestination(newDestination(p.GetNlri(), 0, p))
+		} else {
+			tbl.update(p, oc.RouteSelectionOptionsConfig{})
+		}
+		require.NotNil(t, tbl.GetDestination(p.GetNlri()))
+	}
+}

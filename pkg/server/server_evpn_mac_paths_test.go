@@ -779,3 +779,32 @@ func TestEVPNMACScopeNoTargets(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, r)
 }
+
+func TestEVPNMACScopeVRF(t *testing.T) {
+	s := startEVPNTestServer(t)
+	addVrf(t, s, "blue", "65000:150", []string{"65000:3"}, []string{"65000:1"}, 1)
+	p := newEVPNTestPeer(t, s, "10.1.142.66")
+	s.propagateUpdate(p, []*table.Path{
+		newEVPNMacPath(t, p.peerInfo.Load(), 2, evpnESI2, 7, false),
+		newEVPNMacRoutePath(t, p.peerInfo.Load(), 3, evpnESI2, evpnMac, netip.Addr{},
+			[]bgp.ExtendedCommunityInterface{mobilityRT(3), mobilityRT(900), bgp.NewMacMobilityExtended(41, false)}, false),
+	})
+	local := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, evpnESI1, evpnMac, netip.Addr{},
+		[]bgp.ExtendedCommunityInterface{mobilityRT(900)}, false))
+	local.Nlri.(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).RD = nil
+	local.MACScope = mobilityScope(t, 1)
+	// The global APIs need an RD. A VRF supplies its RD and export RTs
+	// before mobility resolution, independently of its import RTs.
+	_, err := s.RestoreEVPNMacPath(local)
+	require.Error(t, err)
+	_, err = s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{local}})
+	require.Error(t, err)
+	a, err := s.AddPath(apiutil.AddPathRequest{VRFID: "blue", Paths: []*apiutil.Path{local}})
+	require.NoError(t, err)
+	path := s.uuidMap.get(a[0].UUID)
+	require.NotNil(t, path)
+	require.Equal(t, "65000:150", path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute).RD.String())
+	require.True(t, path.HasRouteTarget(mobilityRT(1)))
+	require.True(t, path.HasRouteTarget(mobilityRT(900)))
+	require.Equal(t, uint32(8), mobilityCommunity(path).Sequence)
+}

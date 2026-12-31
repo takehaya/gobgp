@@ -724,7 +724,8 @@ func (t *Table) update(newPath *Path, selectionOptions oc.RouteSelectionOptionsC
 	if mac := evpnMACAddress(nlri); mac != nil {
 		add, remove := routeTargetChanges(dst, newPath, oldPath, macRouteTargetKey)
 		t.macIndex.update(dst, mac, add, remove)
-		if newPath.IsLocal() || oldPath != nil && oldPath.IsLocal() {
+		localChange := newPath.IsLocal() || oldPath != nil && oldPath.IsLocal()
+		if t.localMACIndex != nil && localChange {
 			add, remove = targetChanges(dst, newPath, oldPath, localMACKeys)
 			t.localMACIndex.update(dst, mac, add, remove)
 		}
@@ -907,10 +908,14 @@ func (t *Table) setDestination(dst *destination) {
 	if mac := evpnMACAddress(dst.nlri); mac != nil {
 		if replaced != nil {
 			t.macIndex.update(replaced, mac, nil, routeTargetKeys(macRouteTargetKey, replaced.knownPathList...))
-			t.localMACIndex.update(replaced, mac, nil, localMACKeys(replaced.knownPathList...))
 		}
 		t.macIndex.update(dst, mac, routeTargetKeys(macRouteTargetKey, dst.knownPathList...), nil)
-		t.localMACIndex.update(dst, mac, localMACKeys(dst.knownPathList...), nil)
+		if t.localMACIndex != nil {
+			if replaced != nil {
+				t.localMACIndex.update(replaced, mac, nil, localMACKeys(replaced.knownPathList...))
+			}
+			t.localMACIndex.update(dst, mac, localMACKeys(dst.knownPathList...), nil)
+		}
 	}
 }
 
