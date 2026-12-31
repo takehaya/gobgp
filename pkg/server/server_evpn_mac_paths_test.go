@@ -1030,18 +1030,30 @@ func TestEVPNMACSequenceOverflow(t *testing.T) {
 	}
 }
 
+// Record the order in which the MAC lookup checks the two destinations.
+// A separate lookup could visit them in a different order.
+type tracedMACRT struct {
+	bgp.ExtendedCommunityInterface
+	rd     uint16
+	visits *[]uint16
+}
+
+func (rt tracedMACRT) GetTypes() (bgp.ExtendedCommunityAttrType, bgp.ExtendedCommunityAttrSubType) {
+	*rt.visits = append(*rt.visits, rt.rd)
+	return rt.ExtendedCommunityInterface.GetTypes()
+}
+
 func TestUnscopedMACSequenceOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		localRD uint16
 		localRT uint32
 		targets []uint32
-		want    uint32
+		wantAdd uint32
 	}{
 		{"peer RT first", 1, 2, []uint32{1, 2}, 8},
 		{"local RT first", 1, 2, []uint32{2, 1}, 7},
 		{"peer best in same destination", 2, 1, []uint32{1}, 8},
-		{"different destinations", 1, 1, []uint32{1}, 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := startEVPNTestServer(t)
@@ -1060,7 +1072,48 @@ func TestUnscopedMACSequenceOrder(t *testing.T) {
 			p := toPathApiUtil(newEVPNMacRoutePath(t, nil, 3, evpnESI1, evpnMac, netip.Addr{}, targets, false))
 			added, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{p}})
 			require.NoError(t, err)
-			require.Equal(t, tc.want, mobilityCommunity(s.uuidMap.get(added[0].UUID)).Sequence)
+			require.Equal(t, tc.wantAdd, mobilityCommunity(s.uuidMap.get(added[0].UUID)).Sequence)
+			require.NoError(t, s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{added[0].UUID}}))
+
+			// Restore a stale sequence against the same two siblings.
+			// A local tie keeps the segment at 7 even when AddPath chose 8.
+			targets = append(targets, bgp.NewMacMobilityExtended(5, false))
+			p = toPathApiUtil(newEVPNMacRoutePath(t, nil, 3, evpnESI1, evpnMac, netip.Addr{}, targets, false))
+			restored, err := s.RestoreEVPNMacPath(p)
+			require.NoError(t, err)
+			require.NotNil(t, restored)
+			require.Equal(t, uint32(7), restored.Sequence)
+			require.Equal(t, uint32(7), mobilityCommunity(s.uuidMap.get(restored.UUID)).Sequence)
 		})
 	}
+
+	t.Run("different destinations", func(t *testing.T) {
+		s := startEVPNTestServer(t)
+		var visits []uint16
+		install := func(rd uint16, source *table.PeerInfo) {
+			rt := tracedMACRT{mobilityRT(1), rd, &visits}
+			s.globalRib.Update(newEVPNMacRoutePath(t, source, rd, evpnESI1, evpnMac, netip.Addr{},
+				[]bgp.ExtendedCommunityInterface{rt, bgp.NewMacMobilityExtended(7, false)}, false))
+		}
+		install(1, nil)
+		install(2, &table.PeerInfo{Address: netip.MustParseAddr("192.0.2.2")})
+
+		// Never pass on local-first lookups alone. Bound the loop in
+		// case the index stops returning both traversal orders.
+		first := make(map[uint16]bool)
+		for range 512 {
+			visits = visits[:0]
+			p := newEVPNMacRoutePath(t, nil, 3, evpnESI1, evpnMac, netip.Addr{}, []bgp.ExtendedCommunityInterface{mobilityRT(1)}, false)
+			added, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{toPathApiUtil(p)}})
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint16{1, 2}, visits)
+			require.Equal(t, uint32(7), mobilityCommunity(s.uuidMap.get(added[0].UUID)).Sequence, "RD order %v", visits)
+			first[visits[0]] = true
+			if len(first) == 2 {
+				return
+			}
+			require.NoError(t, s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{added[0].UUID}}))
+		}
+		t.Fatalf("only saw these destinations first: %v", first)
+	})
 }

@@ -4208,6 +4208,8 @@ type RestoreEVPNMacResponse struct {
 // RestoreEVPNMacPath adds a missing local MAC/IP advertisement only if
 // no peer in the same MAC-VRF advertises the MAC on another segment.
 // Two single-homed advertisements always refer to different segments.
+// Even without MACScope, a local sibling tied for the highest sequence
+// lets the restored path reuse that sequence in either candidate order.
 // A nil response without an error means the route no longer needs a
 // restore. A separate ListEVPNMacPaths and AddPath would let a new peer
 // update take effect between the check and the local advertisement.
@@ -4362,7 +4364,9 @@ func applyMACMinimum(mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, kno
 	var minimum *bgp.MacMobilityExtended
 	var ok bool
 	if mode == restoreMAC {
-		// Preserve the ordinary API's minimum even for matching ESIs.
+		// The guard only admits peers on our segment. Even an unscoped
+		// restore reuses a tied local maximum when a peer comes first
+		// in RT or best-path order. Unscoped AddPath increments it there.
 		minimum, ok = ordinaryMACMinimum(mac.ETag, mac.MacAddress, known)
 	} else {
 		minimum, ok = macMobilityMinimum(mac, known)
