@@ -3095,78 +3095,48 @@ func (s *BgpServer) SetPolicies(ctx context.Context, r *api.SetPoliciesRequest) 
 	}, false)
 }
 
-// EVPN MAC MOBILITY HANDLING
-//
-// We don't have multihoming function now, so ignore
-// ESI comparison.
-//
-// RFC7432 15. MAC Mobility
-//
-// A PE detecting a locally attached MAC address for which it had
-// previously received a MAC/IP Advertisement route with the same zero
-// Ethernet segment identifier (single-homed scenarios) advertises it
-// with a MAC Mobility extended community attribute with the sequence
-// number set properly.  In the case of single-homed scenarios, there
-// is no need for ESI comparison.
-
-func getMacMobilityExtendedCommunity(etag uint32, mac net.HardwareAddr, evpnPaths []*table.Path) *bgp.MacMobilityExtended {
-	seqs := make([]struct {
-		seq     int
-		isLocal bool
-	}, 0)
-
-	for _, path := range evpnPaths {
+// ordinaryMACMinimum ignores the ESI. A local path at the maximum
+// settles a tie, regardless of the order of the destinations in the
+// RT/MAC index. Only a strictly higher remote maximum needs a move.
+// Missing communities rank below an explicit sequence of zero.
+func ordinaryMACMinimum(etag uint32, mac net.HardwareAddr, paths []*table.Path) (*bgp.MacMobilityExtended, bool) {
+	var highest int64 = -2
+	var local bool
+	for _, path := range paths {
 		if path == nil {
 			continue
 		}
-		nlri := path.GetNlri().(*bgp.EVPNNLRI)
-		target, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
-		if !ok {
+		r, ok := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+		if !ok || r.ETag != etag || !bytes.Equal(r.MacAddress, mac) {
 			continue
 		}
-		if target.ETag == etag && bytes.Equal(target.MacAddress, mac) {
-			found := false
-			for _, ec := range path.GetExtCommunities() {
-				if t, st := ec.GetTypes(); t == bgp.EC_TYPE_EVPN && st == bgp.EC_SUBTYPE_MAC_MOBILITY {
-					seqs = append(seqs, struct {
-						seq     int
-						isLocal bool
-					}{int(ec.(*bgp.MacMobilityExtended).Sequence), path.IsLocal()})
-					found = true
-					break
-				}
-			}
-
-			if !found {
-				seqs = append(seqs, struct {
-					seq     int
-					isLocal bool
-				}{-1, path.IsLocal()})
-			}
+		seq := int64(-1)
+		if m := mobilityCommunity(path); m != nil {
+			seq = int64(m.Sequence)
+		}
+		if seq > highest || seq == highest && path.IsLocal() {
+			highest, local = seq, path.IsLocal()
 		}
 	}
-
-	if len(seqs) > 0 {
-		newSeq := -2
-		var isLocal bool
-		for _, seq := range seqs {
-			if seq.seq > newSeq {
-				newSeq = seq.seq
-				isLocal = seq.isLocal
-			}
+	if !local {
+		if highest == math.MaxUint32 {
+			return nil, false
 		}
-
-		if !isLocal {
-			newSeq += 1
-		}
-
-		if newSeq != -1 {
-			return &bgp.MacMobilityExtended{
-				Sequence: uint32(newSeq),
-			}
-		}
+		highest++
 	}
-	return nil
+	if highest < 0 {
+		return nil, true
+	}
+	return bgp.NewMacMobilityExtended(uint32(highest), false), true
+}
+
+// Unscoped AddPath historically wraps a remote maximum to zero.
+func getMacMobilityExtendedCommunity(etag uint32, mac net.HardwareAddr, paths []*table.Path) *bgp.MacMobilityExtended {
+	m, ok := ordinaryMACMinimum(etag, mac, paths)
+	if !ok {
+		return bgp.NewMacMobilityExtended(0, false)
+	}
+	return m
 }
 
 func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
@@ -3239,13 +3209,24 @@ func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
 }
 
 func fixupMACSequence(path *table.Path, r *bgp.EVPNMacIPAdvertisementRoute, paths []*table.Path) error {
-	if m := getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, paths); m != nil {
-		pm := getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, []*table.Path{path})
-		if pm == nil {
-			path.SetExtCommunities([]bgp.ExtendedCommunityInterface{m}, false)
-		} else if pm.Sequence < m.Sequence {
-			return fmt.Errorf("invalid MAC mobility sequence number")
+	var minimum *bgp.MacMobilityExtended
+	if path.HasMACScope() {
+		var ok bool
+		minimum, ok = ordinaryMACMinimum(r.ETag, r.MacAddress, paths)
+		if !ok {
+			return errors.New("MAC mobility sequence overflow")
 		}
+	} else {
+		minimum = getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, paths)
+	}
+	if minimum == nil {
+		return nil
+	}
+	current := getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, []*table.Path{path})
+	if current == nil {
+		path.SetExtCommunities([]bgp.ExtendedCommunityInterface{minimum}, false)
+	} else if current.Sequence < minimum.Sequence {
+		return errors.New("invalid MAC mobility sequence number")
 	}
 	return nil
 }
@@ -3406,6 +3387,10 @@ func apiutil2Path(path *apiutil.Path, isVRFTable bool, isWithdraw ...bool) (*tab
 	return p, nil
 }
 
+// AddPath prefers an existing local MAC/IP advertisement when local
+// and peer sequences tie for the maximum. A scoped move that needs to
+// advance beyond the maximum sequence fails before installation.
+// Unscoped moves retain the legacy minimum of zero on overflow.
 func (s *BgpServer) AddPath(req apiutil.AddPathRequest) ([]apiutil.AddPathResponse, error) {
 	return s.addPath(context.Background(), req)
 }
@@ -4206,9 +4191,9 @@ func (s *BgpServer) RestoreEVPNMacPathOnSegment(p *apiutil.Path, physicalESI [10
 }
 
 // AddEVPNMacPathOnSegment originates a learned MAC on an all-active
-// segment, including a transition back to ESI zero. Unlike AddPath it
-// reuses a shared segment's sequence, raises a stale minimum and refuses
-// overflow. A nil result means the advertisement was not installed.
+// segment, including a transition back to ESI zero. It reuses a shared
+// segment's sequence, raises a stale minimum and refuses overflow.
+// A nil result means the advertisement was not installed.
 func (s *BgpServer) AddEVPNMacPathOnSegment(p *apiutil.Path) (*RestoreEVPNMacResponse, error) {
 	return s.installEVPNMacPath(p, nil, originateAttachedMAC)
 }
@@ -4337,12 +4322,14 @@ func prepareMACInstall(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, p
 }
 
 func applyMACMinimum(mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, known []*table.Path, mode macInstallMode) bool {
+	var minimum *bgp.MacMobilityExtended
+	var ok bool
 	if mode == restoreMAC {
 		// Preserve the ordinary API's minimum even for matching ESIs.
-		raiseMACSequence(path, getMacMobilityExtendedCommunity(mac.ETag, mac.MacAddress, known))
-		return true
+		minimum, ok = ordinaryMACMinimum(mac.ETag, mac.MacAddress, known)
+	} else {
+		minimum, ok = macMobilityMinimum(mac, known)
 	}
-	minimum, ok := macMobilityMinimum(mac, known)
 	if ok {
 		raiseMACSequence(path, minimum)
 	}

@@ -935,3 +935,91 @@ func TestEVPNMACScopeZebraRefresh(t *testing.T) {
 	require.NoError(t, refresh())
 	require.False(t, s.HasLocalPath(id))
 }
+
+// Feed both orders directly. The RT/MAC index returns destinations in
+// map order, so a single lookup can hide a first-maximum tie breaker.
+func TestEVPNMACSequenceTie(t *testing.T) {
+	peer := &table.PeerInfo{Address: netip.MustParseAddr("192.0.2.2")}
+	for _, tc := range []struct {
+		name   string
+		seq    uint32
+		absent bool
+	}{
+		{"missing", 0, true},
+		{"zero", 0, false},
+		{"ordinary", 7, false},
+		{"maximum", math.MaxUint32, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets := []bgp.ExtendedCommunityInterface{mobilityRT(1)}
+			candidate := func(source *table.PeerInfo, rd uint16) *table.Path {
+				if tc.absent {
+					return newEVPNMacRoutePath(t, source, rd, evpnESI1, evpnMac, netip.Addr{}, targets, false)
+				}
+				return newEVPNMacPath(t, source, rd, evpnESI1, tc.seq, false)
+			}
+			local, remote := candidate(nil, 1), candidate(peer, 2)
+			for _, scoped := range []bool{false, true} {
+				p := newEVPNMacRoutePath(t, nil, 3, evpnESI1, evpnMac, netip.Addr{}, targets, false)
+				if scoped {
+					require.NoError(t, p.SetMACScope(mobilityScope(t, 1).L2RTs))
+				}
+				mac := p.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+				for _, known := range [][]*table.Path{{remote, local}, {local, remote}} {
+					add, restore := p.Clone(false), p.Clone(false)
+					require.NoError(t, fixupMACSequence(add, mac, known))
+					require.Equal(t, mobilityCommunity(local), mobilityCommunity(add))
+					require.True(t, applyMACMinimum(mac, restore, known, restoreMAC))
+					require.Equal(t, mobilityCommunity(local), mobilityCommunity(restore))
+				}
+			}
+		})
+	}
+}
+
+func TestEVPNMACSequenceOverflow(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		s := startEVPNTestServer(t)
+		peer := newEVPNTestPeer(t, s, "10.1.142.66")
+		s.propagateUpdate(peer, []*table.Path{newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI2, math.MaxUint32, false)})
+		local := func(esi bgp.EthernetSegmentIdentifier) *apiutil.Path {
+			p := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, esi, evpnMac, netip.Addr{}, []bgp.ExtendedCommunityInterface{mobilityRT(1)}, false))
+			if scoped {
+				p.MACScope = mobilityScope(t, 1)
+			}
+			return p
+		}
+		// Restores decline even on the same segment. Originating a
+		// real move needs an increment, while a shared segment can reuse.
+		r, err := s.RestoreEVPNMacPath(local(evpnESI2))
+		require.NoError(t, err)
+		require.Nil(t, r)
+		r, err = s.RestoreEVPNMacPathOnSegment(local(evpnESI2), table.WireESI(evpnESI2))
+		require.NoError(t, err)
+		require.Nil(t, r)
+		r, err = s.AddEVPNMacPathOnSegment(local(evpnESI1))
+		require.NoError(t, err)
+		require.Nil(t, r)
+		p := local(evpnESI1)
+		added, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{p}})
+		if scoped {
+			require.ErrorContains(t, err, "MAC mobility sequence overflow")
+			// An explicit sequence cannot satisfy the minimum either.
+			explicit := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, math.MaxUint32, false))
+			explicit.MACScope = p.MACScope
+			_, err = s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{explicit}})
+			require.ErrorContains(t, err, "MAC mobility sequence overflow")
+			tbl, _ := s.globalRib.GetTable(bgp.RF_EVPN)
+			require.Nil(t, tbl.GetDestination(p.Nlri))
+		} else {
+			// The unscoped ordinary API retains its legacy wire result.
+			require.NoError(t, err)
+			require.Equal(t, bgp.NewMacMobilityExtended(0, false), mobilityCommunity(s.uuidMap.get(added[0].UUID)))
+			require.NoError(t, s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{added[0].UUID}}))
+		}
+		r, err = s.AddEVPNMacPathOnSegment(local(evpnESI2))
+		require.NoError(t, err)
+		require.NotNil(t, r)
+		require.Equal(t, uint32(math.MaxUint32), r.Sequence)
+	}
+}
