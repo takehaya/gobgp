@@ -3095,24 +3095,59 @@ func (s *BgpServer) SetPolicies(ctx context.Context, r *api.SetPoliciesRequest) 
 	}, false)
 }
 
-// ordinaryMACMinimum ignores the ESI. A local path at the maximum
-// settles a tie, regardless of the order of the destinations in the
-// RT/MAC index. Only a strictly higher remote maximum needs a move.
-// Missing communities rank below an explicit sequence of zero.
+// A missing community ranks below an explicit zero. A nonmatching
+// path ranks below both, including on an RT/MAC hash collision.
+func macSequenceRank(path *table.Path, etag uint32, mac net.HardwareAddr) int64 {
+	if path == nil {
+		return -2
+	}
+	r, ok := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	if !ok || r.ETag != etag || !bytes.Equal(r.MacAddress, mac) {
+		return -2
+	}
+	if m := mobilityCommunity(path); m != nil {
+		return int64(m.Sequence)
+	}
+	return -1
+}
+
+// Unscoped AddPath historically takes the first maximum. RTs are in
+// advertisement order and paths within a destination in best-path order.
+// Only destination order within one RT comes from a map. Prefer a local
+// winner there, preserving both of the defined orders.
+func (s *BgpServer) unscopedMACWinner(path *table.Path, mac *bgp.EVPNMacIPAdvertisementRoute) *table.Path {
+	var winner *table.Path
+	var highest int64 = -2
+	for _, rt := range path.GetRouteTargets() {
+		earlierRTs := highest
+		var last table.PathDestLocalKey
+		paths := s.globalRib.GetPathListWithMac(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, rt, mac.MacAddress)
+		for _, p := range paths {
+			seq := macSequenceRank(p, mac.ETag, mac.MacAddress)
+			if seq <= earlierRTs || seq < highest {
+				continue
+			}
+			// The paths of one destination are contiguous. Its first
+			// path at this sequence wins over its other paths at it.
+			dest := p.GetDestLocalKey()
+			if seq > highest || dest != last && p.IsLocal() {
+				highest, winner = seq, p
+			}
+			last = dest
+		}
+	}
+	return winner
+}
+
+// Ordinary mobility ignores the ESI. Scoped adds and restores reuse a
+// local maximum regardless of candidate order.
 func ordinaryMACMinimum(etag uint32, mac net.HardwareAddr, paths []*table.Path) (*bgp.MacMobilityExtended, bool) {
 	var highest int64 = -2
 	var local bool
 	for _, path := range paths {
-		if path == nil {
+		seq := macSequenceRank(path, etag, mac)
+		if seq < -1 {
 			continue
-		}
-		r, ok := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
-		if !ok || r.ETag != etag || !bytes.Equal(r.MacAddress, mac) {
-			continue
-		}
-		seq := int64(-1)
-		if m := mobilityCommunity(path); m != nil {
-			seq = int64(m.Sequence)
 		}
 		if seq > highest || seq == highest && path.IsLocal() {
 			highest, local = seq, path.IsLocal()
@@ -3172,11 +3207,11 @@ func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
 				if path.HasMACScope() || path.IsStickyMac() {
 					break
 				}
-				var paths []*table.Path
-				for _, ec := range path.GetRouteTargets() {
-					paths = append(paths, s.globalRib.GetPathListWithMac(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, ec, r.MacAddress)...)
+				winner := s.unscopedMACWinner(path, r)
+				if winner == nil {
+					break
 				}
-				if err := fixupMACSequence(path, r, paths); err != nil {
+				if err := fixupMACSequence(path, r, []*table.Path{winner}); err != nil {
 					return err
 				}
 			case *bgp.EVPNEthernetSegmentRoute:
@@ -3265,7 +3300,9 @@ func (s *BgpServer) propagateLocalPaths(paths []*table.Path, refresh bool) error
 		if id := path.UUID(); refresh && id != nil && !s.HasLocalPath(*id) {
 			return false
 		}
-		if path.IsWithdraw || path.IsStickyMac() {
+		// Never leave an unreachable nexthop usable because its old
+		// sequence would fail a new advertisement. Recheck on recovery.
+		if path.IsWithdraw || path.IsStickyMac() || refresh && path.IsNexthopInvalid {
 			return true
 		}
 		err := s.checkScopedMACSequence(path)
@@ -3387,10 +3424,10 @@ func apiutil2Path(path *apiutil.Path, isVRFTable bool, isWithdraw ...bool) (*tab
 	return p, nil
 }
 
-// AddPath prefers an existing local MAC/IP advertisement when local
-// and peer sequences tie for the maximum. A scoped move that needs to
-// advance beyond the maximum sequence fails before installation.
-// Unscoped moves retain the legacy minimum of zero on overflow.
+// AddPath with MACScope reuses a local maximum on a tie and rejects
+// a move requiring sequence overflow. Unscoped adds retain RT and
+// best-path order, prefer local across otherwise unordered destinations
+// and retain the legacy minimum of zero on overflow.
 func (s *BgpServer) AddPath(req apiutil.AddPathRequest) ([]apiutil.AddPathResponse, error) {
 	return s.addPath(context.Background(), req)
 }

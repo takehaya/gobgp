@@ -921,6 +921,12 @@ func TestEVPNMACScopeZebraRefresh(t *testing.T) {
 	s.propagateUpdate(peer, []*table.Path{remote})
 	require.ErrorContains(t, refresh(), "invalid MAC mobility sequence")
 	require.Same(t, installed, s.uuidMap.get(id))
+	// An unreachable nexthop must be invalidated even when the path
+	// could no longer be advertised at its current sequence.
+	cache[installed.GetNexthop()] = math.MaxUint32
+	require.NoError(t, refresh())
+	require.True(t, s.uuidMap.get(id).IsNexthopInvalid)
+	cache[installed.GetNexthop()] = 15
 	s.propagateUpdate(peer, []*table.Path{remote.Clone(true)})
 	require.NoError(t, refresh())
 	med, err := s.uuidMap.get(id).GetMed()
@@ -1021,5 +1027,40 @@ func TestEVPNMACSequenceOverflow(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, r)
 		require.Equal(t, uint32(math.MaxUint32), r.Sequence)
+	}
+}
+
+func TestUnscopedMACSequenceOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		localRD uint16
+		localRT uint32
+		targets []uint32
+		want    uint32
+	}{
+		{"peer RT first", 1, 2, []uint32{1, 2}, 8},
+		{"local RT first", 1, 2, []uint32{2, 1}, 7},
+		{"peer best in same destination", 2, 1, []uint32{1}, 8},
+		{"different destinations", 1, 1, []uint32{1}, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startEVPNTestServer(t)
+			peer := newEVPNTestPeer(t, s, "10.1.142.66")
+			local := newEVPNMacRoutePath(t, nil, tc.localRD, evpnESI1, evpnMac, netip.Addr{},
+				[]bgp.ExtendedCommunityInterface{mobilityRT(tc.localRT), bgp.NewMacMobilityExtended(7, false)}, false)
+			s.propagateUpdate(nil, []*table.Path{local})
+			remote := newEVPNMacPath(t, peer.peerInfo.Load(), 2, evpnESI1, 7, false)
+			attrs := append(remote.GetFullPathAttrs(), bgp.NewPathAttributeLocalPref(200))
+			remote = table.NewPath(bgp.RF_EVPN, peer.peerInfo.Load(), bgp.PathNLRI{NLRI: remote.GetNlri()}, false, attrs, time.Now(), false)
+			s.propagateUpdate(peer, []*table.Path{remote})
+			var targets []bgp.ExtendedCommunityInterface
+			for _, id := range tc.targets {
+				targets = append(targets, mobilityRT(id))
+			}
+			p := toPathApiUtil(newEVPNMacRoutePath(t, nil, 3, evpnESI1, evpnMac, netip.Addr{}, targets, false))
+			added, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{p}})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, mobilityCommunity(s.uuidMap.get(added[0].UUID)).Sequence)
+		})
 	}
 }
