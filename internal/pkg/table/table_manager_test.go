@@ -3039,3 +3039,46 @@ func TestMUPISDUpdateAndWithdrawal(t *testing.T) {
 		}
 	}
 }
+
+func TestMACScopeWithdrawal(t *testing.T) {
+	rt := func(id uint32) bgp.ExtendedCommunityInterface {
+		return bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, id, true)
+	}
+	wire, err := rt(150).Serialize()
+	require.NoError(t, err)
+	raw := bgp.NewUnknownExtended(bgp.ExtendedCommunityAttrType(wire[0]), wire[1:])
+	for _, tc := range []struct {
+		name                  string
+		target                bgp.ExtendedCommunityInterface
+		tag                   uint32
+		sticky, sameESI, move bool
+	}{
+		{"shared IP-VRF", rt(200), 0, false, false, false},
+		{"shared MAC-VRF", raw, 0, false, false, true},
+		{"other tag", rt(150), 1, false, false, false},
+		{"sticky", rt(150), 0, true, false, false},
+		{"same segment", rt(150), 0, false, true, false},
+		{"different encoding", bgp.NewFourOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, 150, true), 0, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+			local := macIndexTestPath(t, nil, 1, 0, rt(150), rt(900), bgp.NewMacMobilityExtended(0, tc.sticky))
+			keys := [][8]byte{[8]byte(wire), [8]byte(wire)}
+			require.NoError(t, local.SetMACScope(keys))
+			keys[0], keys[1] = [8]byte{}, [8]byte{}
+			manager.Update(local.Clone(false))
+			p := macIndexTestPath(t, &PeerInfo{Address: netip.MustParseAddr("192.0.2.2")}, 2, 0, tc.target, tc.target, rt(900), bgp.NewMacMobilityExtended(7, false))
+			r := p.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+			r.ETag = tc.tag
+			if !tc.sameESI {
+				r.ESI.Value = []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}
+			}
+			if tc.move {
+				require.Len(t, manager.handleMacMobility(p), 1)
+			}
+			manager.Update(p)
+			tbl, _ := manager.GetTable(bgp.RF_EVPN)
+			require.Equal(t, tc.move, tbl.GetDestination(local.GetNlri()) == nil)
+		})
+	}
+}

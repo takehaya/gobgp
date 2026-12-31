@@ -499,10 +499,10 @@ type Table struct {
 	Family       bgp.Family
 	destinations *Destinations
 	logger       *slog.Logger
-	// index of evpn prefixes with paths to a specific MAC in a MAC-VRF
-	// this is a map[rt, MAC address]map[addrPrefixKey][]nlri
-	// this holds a map for a set of prefixes.
-	macIndex *EVPNMacNLRIs
+	// macIndex includes all RTs. The inbound mobility lookup only needs
+	// local MAC-VRF targets, even if every BD advertises one IP-VRF RT.
+	macIndex      *EVPNMacNLRIs
+	localMACIndex *EVPNMacNLRIs
 	// vpnIdx maps a Route Target to the destinations that have a path with
 	// it. Non-nil only for families that carry RT extended communities
 	// (VPNV4-6, EVPN, ...).
@@ -546,6 +546,9 @@ func newTable(logger *slog.Logger, rf bgp.Family, shardCount uint32, dsts ...*de
 		logger:       logger,
 		macIndex:     NewEVPNMacNLRIs(),
 		vpnIdx:       vpnIdx,
+	}
+	if rf == bgp.RF_EVPN {
+		t.localMACIndex = NewEVPNMacNLRIs()
 	}
 	for _, dst := range dsts {
 		t.setDestination(dst)
@@ -721,6 +724,10 @@ func (t *Table) update(newPath *Path, selectionOptions oc.RouteSelectionOptionsC
 	if mac := evpnMACAddress(nlri); mac != nil {
 		add, remove := routeTargetChanges(dst, newPath, oldPath, macRouteTargetKey)
 		t.macIndex.update(dst, mac, add, remove)
+		if newPath.IsLocal() || oldPath != nil && oldPath.IsLocal() {
+			add, remove = targetChanges(dst, newPath, oldPath, localMACKeys)
+			t.localMACIndex.update(dst, mac, add, remove)
+		}
 	}
 
 	t.vpnIdx.update(dst, newPath, oldPath)
@@ -900,8 +907,10 @@ func (t *Table) setDestination(dst *destination) {
 	if mac := evpnMACAddress(dst.nlri); mac != nil {
 		if replaced != nil {
 			t.macIndex.update(replaced, mac, nil, routeTargetKeys(macRouteTargetKey, replaced.knownPathList...))
+			t.localMACIndex.update(replaced, mac, nil, localMACKeys(replaced.knownPathList...))
 		}
 		t.macIndex.update(dst, mac, routeTargetKeys(macRouteTargetKey, dst.knownPathList...), nil)
+		t.localMACIndex.update(dst, mac, localMACKeys(dst.knownPathList...), nil)
 	}
 }
 
@@ -1019,23 +1028,8 @@ func (t *Table) GetKnownPathListWithMac(id string, as uint32, rt bgp.ExtendedCom
 	if err != nil {
 		return nil
 	}
-	key := macKeyHash(rtKey, mac)
 	var paths []*Path
-	dests := t.macIndex.destinations(key)
-
-	// For each destination, lock its shard before accessing
-	for _, dst := range dests {
-		shard := t.destinations.getShard(dst.nlri)
-		if shard == nil {
-			continue
-		}
-		shard.mu.RLock()
-		// A path may have lost the requested RT while the lookup waited for
-		// the shard lock. Recheck the membership before reading its paths.
-		if !t.macIndex.contains(key, dst) {
-			shard.mu.RUnlock()
-			continue
-		}
+	t.walkMAC(t.macIndex, macKeyHash(rtKey, mac), func(dst *destination) {
 		if onlyBest {
 			path := dst.GetBestPath(id, as)
 			if path != nil && path.HasRouteTarget(rt) {
@@ -1050,7 +1044,77 @@ func (t *Table) GetKnownPathListWithMac(id string, as uint32, rt bgp.ExtendedCom
 				}
 			}
 		}
+	})
+	return paths
+}
+
+// walkMAC takes the index snapshot before locking a shard. Updates hold
+// the shard and then lock the index, so never take both in reverse order.
+func (t *Table) walkMAC(index *EVPNMacNLRIs, key macKey, visit func(*destination)) {
+	for _, dst := range index.destinations(key) {
+		shard := t.destinations.getShard(dst.nlri)
+		if shard == nil {
+			continue
+		}
+		shard.mu.RLock()
+		if index.contains(key, dst) {
+			visit(dst)
+		}
 		shard.mu.RUnlock()
+	}
+}
+
+func localMACKeys(paths ...*Path) []uint64 {
+	var keys []uint64
+	for _, path := range paths {
+		if !path.IsLocal() {
+			continue
+		}
+		for _, rt := range path.GetRouteTargets() {
+			if key, err := macRouteTargetKey(rt); err == nil && path.allowsMACRT(key) {
+				keys = append(keys, key)
+			}
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
+
+// MACMobilityPaths returns competitors for an RT2, once per installed
+// path. Each side must allow the same target. For a restore, targets can
+// also be the original RTs before import. Received paths can only displace
+// local advertisements and need never search other received paths.
+func (t *Table) MACMobilityPaths(path *Path, targets []bgp.ExtendedCommunityInterface) []*Path {
+	want := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	index := t.macIndex
+	inbound := !path.IsLocal()
+	if inbound {
+		index = t.localMACIndex
+	}
+	seenRT := make(map[uint64]bool)
+	seen := make(map[*Path]bool)
+	var paths []*Path
+	for _, rt := range targets {
+		key, err := macRouteTargetKey(rt)
+		if err != nil || seenRT[key] || !path.allowsMACRT(key) {
+			continue
+		}
+		seenRT[key] = true
+		t.walkMAC(index, macKeyHash(key, want.MacAddress), func(dst *destination) {
+			// Recheck the MAC in case of a hash collision and the RT on
+			// each path. Siblings can have different targets and scopes.
+			got := dst.nlri.(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+			if got.ETag != want.ETag || !bytes.Equal(got.MacAddress, want.MacAddress) {
+				return
+			}
+			for _, other := range dst.knownPathList {
+				if seen[other] || inbound && !other.IsLocal() || !other.allowsMACRT(key) || !other.HasRouteTarget(rt) {
+					continue
+				}
+				seen[other] = true
+				paths = append(paths, other)
+			}
+		})
 	}
 	return paths
 }

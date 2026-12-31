@@ -269,12 +269,18 @@ func routeTargetKeys(keyFor func(bgp.ExtendedCommunityInterface) (uint64, error)
 // removals and keeps targets still present on other installed paths.
 // The caller must hold the shard lock of dest.
 func routeTargetChanges(dest *destination, newPath, oldPath *Path, keyFor func(bgp.ExtendedCommunityInterface) (uint64, error)) (add, remove []uint64) {
+	return targetChanges(dest, newPath, oldPath, func(paths ...*Path) []uint64 {
+		return routeTargetKeys(keyFor, paths...)
+	})
+}
+
+func targetChanges(dest *destination, newPath, oldPath *Path, keys func(...*Path) []uint64) (add, remove []uint64) {
 	var newKeys, oldKeys []uint64
 	if !newPath.IsWithdraw {
-		newKeys = routeTargetKeys(keyFor, newPath)
+		newKeys = keys(newPath)
 	}
 	if oldPath != nil {
-		oldKeys = routeTargetKeys(keyFor, oldPath)
+		oldKeys = keys(oldPath)
 	}
 	if slices.Equal(newKeys, oldKeys) {
 		return nil, nil
@@ -291,7 +297,7 @@ func routeTargetChanges(dest *destination, newPath, oldPath *Path, keyFor func(b
 	}
 	if len(remove) > 0 {
 		// Keep the Route Targets that another path of dest still has.
-		left := routeTargetKeys(keyFor, dest.knownPathList...)
+		left := keys(dest.knownPathList...)
 		remove = slices.DeleteFunc(remove, func(key uint64) bool {
 			_, ok := slices.BinarySearch(left, key)
 			return ok

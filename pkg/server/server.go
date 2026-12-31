@@ -3198,20 +3198,16 @@ func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
 				// moves. It is advertised with the sticky flag and
 				// sequence number zero, whatever the other routes of
 				// the MAC carry.
-				if path.IsStickyMac() {
+				// Scoped paths resolve their targets after import.
+				if path.HasMACScope() || path.IsStickyMac() {
 					break
 				}
 				var paths []*table.Path
 				for _, ec := range path.GetRouteTargets() {
 					paths = append(paths, s.globalRib.GetPathListWithMac(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, ec, r.MacAddress)...)
 				}
-				if m := getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, paths); m != nil {
-					pm := getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, []*table.Path{path})
-					if pm == nil {
-						path.SetExtCommunities([]bgp.ExtendedCommunityInterface{m}, false)
-					} else if pm != nil && pm.Sequence < m.Sequence {
-						return fmt.Errorf("invalid MAC mobility sequence number")
-					}
+				if err := fixupMACSequence(path, r, paths); err != nil {
+					return err
 				}
 			case *bgp.EVPNEthernetSegmentRoute:
 				// RFC7432: BGP MPLS-Based Ethernet VPN
@@ -3242,12 +3238,39 @@ func (s *BgpServer) fixupApiPath(vrfId string, pathList []*table.Path) error {
 	return nil
 }
 
+func fixupMACSequence(path *table.Path, r *bgp.EVPNMacIPAdvertisementRoute, paths []*table.Path) error {
+	if m := getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, paths); m != nil {
+		pm := getMacMobilityExtendedCommunity(r.ETag, r.MacAddress, []*table.Path{path})
+		if pm == nil {
+			path.SetExtCommunities([]bgp.ExtendedCommunityInterface{m}, false)
+		} else if pm.Sequence < m.Sequence {
+			return fmt.Errorf("invalid MAC mobility sequence number")
+		}
+	}
+	return nil
+}
+
 func (s *BgpServer) addPathList(vrfId string, pathList []*table.Path) error {
 	if err := s.fixupApiPath(vrfId, pathList); err != nil {
 		return err
 	}
-	s.installLocalPaths(pathList, nil)
-	return nil
+	// The import result, mobility check, table update and UUID publication
+	// must all see the same ordering with respect to a peer moving the MAC.
+	var seqErr error
+	s.installLocalPaths(pathList, func(path *table.Path) bool {
+		if !path.HasMACScope() || path.IsWithdraw || path.IsStickyMac() {
+			return true
+		}
+		tbl, ok := s.globalRib.GetTable(bgp.RF_EVPN)
+		if !ok {
+			seqErr = fmt.Errorf("address family: %s not supported", bgp.RF_EVPN)
+			return false
+		}
+		mac := path.GetNlri().(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+		seqErr = fixupMACSequence(path, mac, tbl.MACMobilityPaths(path, path.GetRouteTargets()))
+		return seqErr == nil
+	})
+	return seqErr
 }
 
 func (s *BgpServer) installLocalPaths(pathList []*table.Path, accept func(*table.Path) bool) {
@@ -3268,7 +3291,27 @@ func (s *BgpServer) addPathStream(ctx context.Context, vrfId string, pathList []
 	return err
 }
 
+func localEVPNMac(p *apiutil.Path) (*bgp.EVPNMacIPAdvertisementRoute, error) {
+	if p == nil || p.Family != bgp.RF_EVPN || p.PeerASN != 0 || p.PeerAddress.IsValid() {
+		return nil, errors.New("expected a local EVPN advertisement")
+	}
+	nlri, ok := p.Nlri.(*bgp.EVPNNLRI)
+	if !ok || nlri == nil || nlri.RouteType != bgp.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT {
+		return nil, errors.New("expected an EVPN MAC/IP advertisement")
+	}
+	mac, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
+	if !ok || mac == nil || len(mac.MacAddress) != 6 || mac.RD == nil {
+		return nil, errors.New("invalid EVPN MAC/IP advertisement")
+	}
+	return mac, nil
+}
+
 func apiutil2Path(path *apiutil.Path, isVRFTable bool, isWithdraw ...bool) (*table.Path, error) {
+	if path.MACScope != nil {
+		if _, err := localEVPNMac(path); err != nil {
+			return nil, err
+		}
+	}
 	var source *table.PeerInfo
 	if path.PeerASN != 0 {
 		source = &table.PeerInfo{
@@ -3332,6 +3375,11 @@ func apiutil2Path(path *apiutil.Path, isVRFTable bool, isWithdraw ...bool) (*tab
 	p := table.NewPath(path.Family, source, bgp.PathNLRI{NLRI: path.Nlri, ID: path.RemoteID}, doWithdraw, pattrs, timestamp, path.NoImplicitWithdraw)
 	if p == nil {
 		return nil, fmt.Errorf("invalid path: %v", path)
+	}
+	if path.MACScope != nil {
+		if err := p.SetMACScope(path.MACScope.L2RTs); err != nil {
+			return nil, err
+		}
 	}
 	p.SetIsFromExternal(path.IsFromExternal)
 	return p, nil
@@ -4105,8 +4153,8 @@ func (s *BgpServer) ListEVPNMacPaths(rts []bgp.ExtendedCommunityInterface, mac n
 	return nil
 }
 
-// RestoreEVPNMacResponse reports the sequence actually installed after
-// considering all targets, including any added by global import policy.
+// RestoreEVPNMacResponse reports the sequence installed after import.
+// With MACScope only the declared MAC-VRF targets set the minimum.
 type RestoreEVPNMacResponse struct {
 	UUID     uuid.UUID
 	Sequence uint32
@@ -4151,16 +4199,12 @@ const (
 )
 
 func (s *BgpServer) installEVPNMacPath(p *apiutil.Path, physical *[10]byte, mode macInstallMode) (*RestoreEVPNMacResponse, error) {
-	if p == nil || p.Family != bgp.RF_EVPN || p.Withdrawal || p.PeerASN != 0 || p.PeerAddress.IsValid() {
+	if p == nil || p.Withdrawal {
 		return nil, errors.New("expected a local EVPN advertisement")
 	}
-	nlri, ok := p.Nlri.(*bgp.EVPNNLRI)
-	if !ok || nlri == nil || nlri.RouteType != bgp.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT {
-		return nil, errors.New("expected an EVPN MAC/IP advertisement")
-	}
-	mac, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
-	if !ok || mac == nil || len(mac.MacAddress) != 6 || mac.RD == nil {
-		return nil, errors.New("invalid EVPN MAC/IP advertisement")
+	mac, err := localEVPNMac(p)
+	if err != nil {
+		return nil, err
 	}
 	if wire := table.WireESI(mac.ESI); physical != nil && wire != [10]byte{} && wire != *physical {
 		return nil, errors.New("advertised ESI differs from the local attachment")
@@ -4187,10 +4231,22 @@ func (s *BgpServer) installEVPNMacPath(p *apiutil.Path, physical *[10]byte, mode
 			return err
 		}
 		path.SetUUID(id)
+		var installed *table.Path
 		s.installLocalPaths([]*table.Path{path}, func(effective *table.Path) bool {
-			return prepareMACInstall(tbl, mac, effective, targets, mode)
+			if !prepareMACInstall(tbl, mac, effective, targets, mode) {
+				return false
+			}
+			// This advertisement will commit before the bucket is released.
+			// Record the winner here. A subsequent peer update can remove
+			// its UUID as soon as installLocalPaths releases the bucket.
+			installed = effective
+			return true
 		})
-		if installed := s.uuidMap.get(id); installed != nil {
+		if !path.HasMACScope() {
+			// Keep the original liveness check for unscoped callers.
+			installed = s.uuidMap.get(id)
+		}
+		if installed != nil {
 			added = &RestoreEVPNMacResponse{UUID: id}
 			if m := mobilityCommunity(installed); m != nil {
 				added.Sequence = m.Sequence
@@ -4201,8 +4257,6 @@ func (s *BgpServer) installEVPNMacPath(p *apiutil.Path, physical *[10]byte, mode
 	return added, err
 }
 
-// Import policy can reject the path or add another VPN. Check both the
-// producer's original targets and the effective ones before installation.
 func prepareMACInstall(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, configured []bgp.ExtendedCommunityInterface, mode macInstallMode) bool {
 	if path.IsWithdraw {
 		return false
@@ -4211,6 +4265,30 @@ func prepareMACInstall(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, p
 	if len(targets) == 0 {
 		return false
 	}
+	if path.HasMACScope() {
+		known := tbl.MACMobilityPaths(path, targets)
+		if mode != originateAttachedMAC {
+			// Ownership of the exact local NLRI survives a change of RTs,
+			// even when no active MAC-VRF target remains.
+			if dst := tbl.GetDestination(path.GetNlri()); dst != nil &&
+				slices.ContainsFunc(dst.GetKnownPathList(table.GLOBAL_RIB_NAME, 0), (*table.Path).IsLocal) {
+				return false
+			}
+			blocks := func(p *table.Path) bool {
+				return blocksMACRestore(mac, p, mode == restoreAttachedMAC)
+			}
+			// An L2 RT removed by policy can still veto a restore, but
+			// only the effective L2 targets set the sequence.
+			removed := slices.DeleteFunc(configured, path.HasRouteTarget)
+			if slices.ContainsFunc(known, blocks) || slices.ContainsFunc(tbl.MACMobilityPaths(path, removed), blocks) {
+				return false
+			}
+		}
+		return applyMACMinimum(mac, path, known, mode)
+	}
+
+	// Preserve all-target matching before and after import for callers
+	// that did not declare a scope.
 	seen := make(map[string]bool)
 	var known []*table.Path
 	for _, rt := range append(targets, configured...) {
@@ -4230,6 +4308,10 @@ func prepareMACInstall(tbl *table.Table, mac *bgp.EVPNMacIPAdvertisementRoute, p
 			known = append(known, installed)
 		}
 	}
+	return applyMACMinimum(mac, path, known, mode)
+}
+
+func applyMACMinimum(mac *bgp.EVPNMacIPAdvertisementRoute, path *table.Path, known []*table.Path, mode macInstallMode) bool {
 	if mode == restoreMAC {
 		// Preserve the ordinary API's minimum even for matching ESIs.
 		raiseMACSequence(path, getMacMobilityExtendedCommunity(mac.ETag, mac.MacAddress, known))

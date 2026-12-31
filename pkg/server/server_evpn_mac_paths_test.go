@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	api "github.com/osrg/gobgp/v4/api"
@@ -397,7 +398,7 @@ func TestRestoreEVPNMacPathOnSegment(t *testing.T) {
 			require.Equal(t, tc.allow, r != nil)
 			if r != nil {
 				want := uint32(7)
-				if table.WireESI(tc.wire) != ([10]byte{}) {
+				if table.WireESI(tc.wire) != [10]byte{} {
 					want = 6
 				}
 				require.Equal(t, want, r.Sequence)
@@ -427,4 +428,354 @@ func TestEVPNMacMinimum(t *testing.T) {
 	}
 	_, ok = macMobilityMinimum(want, []*table.Path{newEVPNMacPath(t, source, 3, evpnESI2, math.MaxUint32, false)})
 	require.False(t, ok)
+}
+
+func mobilityRT(n uint32) bgp.ExtendedCommunityInterface {
+	return bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, n, true)
+}
+
+func TestEVPNMACScopeWire(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ip     netip.Addr
+		peerRT uint32
+		sticky bool
+	}{
+		{"mac", netip.Addr{}, 0, false},
+		{"ipv4", netip.MustParseAddr("192.0.2.1"), 0, false},
+		{"ipv6-move", netip.MustParseAddr("2001:db8::1"), 150, false},
+		{"sticky", netip.Addr{}, 150, true},
+		{"l3-match", netip.MustParseAddr("192.0.2.2"), 900, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startEVPNTestServer(t)
+			if tc.peerRT != 0 {
+				p := newEVPNTestPeer(t, s, "10.1.142.66")
+				remote := newEVPNMacRoutePath(t, p.peerInfo.Load(), 3, evpnESI2, evpnMac, netip.Addr{},
+					[]bgp.ExtendedCommunityInterface{mobilityRT(tc.peerRT), bgp.NewMacMobilityExtended(7, false)}, false)
+				s.propagateUpdate(p, []*table.Path{remote})
+			}
+			exts := []bgp.ExtendedCommunityInterface{mobilityRT(150)}
+			if tc.ip.IsValid() {
+				exts = append(exts, mobilityRT(900))
+			}
+			if tc.sticky {
+				exts = append(exts, bgp.NewMacMobilityExtended(0, true))
+			}
+			local := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, evpnESI1, evpnMac, tc.ip, exts, false))
+			added, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{local}})
+			require.NoError(t, err)
+			path := s.uuidMap.get(added[0].UUID)
+			require.NotNil(t, path)
+			require.NoError(t, s.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{added[0].UUID}}))
+			local.MACScope = mobilityScope(t, 150)
+			added, err = s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{local}})
+			require.NoError(t, err)
+			scoped := s.uuidMap.get(added[0].UUID)
+			require.NotNil(t, scoped)
+			serialize := func(p *table.Path) []byte {
+				msgs := table.CreateUpdateMsgFromPaths([]*table.Path{p})
+				require.Len(t, msgs, 1)
+				wire, err := msgs[0].Serialize()
+				require.NoError(t, err)
+				return wire
+			}
+			for _, withdraw := range []bool{false, true} {
+				wire := serialize(path.Clone(withdraw))
+				t.Logf("UPDATE %s %t %x", tc.name, withdraw, wire)
+				if tc.peerRT != 900 || withdraw {
+					require.Equal(t, wire, serialize(scoped.Clone(withdraw)))
+				} else {
+					require.Equal(t, uint32(8), mobilityCommunity(path).Sequence)
+					require.Nil(t, mobilityCommunity(scoped))
+				}
+			}
+		})
+	}
+}
+
+func mobilityScope(t *testing.T, ids ...uint32) *apiutil.EVPNMACScope {
+	t.Helper()
+	scope := &apiutil.EVPNMACScope{}
+	for _, id := range ids {
+		b, err := mobilityRT(id).Serialize()
+		require.NoError(t, err)
+		scope.L2RTs = append(scope.L2RTs, [8]byte(b))
+	}
+	return scope
+}
+
+func TestEVPNMACScope(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		other, seq, want uint32
+		mode             string
+	}{
+		{"automatic", 900, 41, 0, "add"},
+		{"explicit", 900, 41, 5, "add"},
+		{"shared", 150, 7, 8, "add"},
+		{"restore", 900, 41, 5, "restore"},
+		{"attached", 900, math.MaxUint32, 5, "attached"},
+		{"segment", 900, 41, 5, "segment"},
+		{"segment maximum", 900, math.MaxUint32, 5, "segment"},
+		{"real move", 150, 7, 8, "segment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startEVPNTestServer(t)
+			p := newEVPNTestPeer(t, s, "10.1.142.66")
+			remote := newEVPNMacRoutePath(t, p.peerInfo.Load(), 2, evpnESI2, evpnMac, netip.MustParseAddr("192.0.2.1"), []bgp.ExtendedCommunityInterface{mobilityRT(tc.other), bgp.NewMacMobilityExtended(tc.seq, false)}, false)
+			s.propagateUpdate(p, []*table.Path{remote})
+			exts := []bgp.ExtendedCommunityInterface{mobilityRT(900), mobilityRT(150)}
+			if tc.want == 5 || tc.mode == "segment" {
+				exts = append(exts, bgp.NewMacMobilityExtended(5, false))
+			}
+			want := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, evpnESI1, evpnMac, netip.MustParseAddr("2001:db8::9"), exts, false))
+			want.MACScope = mobilityScope(t, 150)
+			var r *RestoreEVPNMacResponse
+			var err error
+			switch tc.mode {
+			case "restore":
+				r, err = s.RestoreEVPNMacPath(want)
+			case "attached":
+				r, err = s.RestoreEVPNMacPathOnSegment(want, table.WireESI(evpnESI1))
+			case "segment":
+				r, err = s.AddEVPNMacPathOnSegment(want)
+			default:
+				a, e := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{want}})
+				require.NoError(t, e)
+				r = &RestoreEVPNMacResponse{UUID: a[0].UUID}
+			}
+			require.NoError(t, err)
+			require.NotNil(t, r)
+			if tc.mode != "add" {
+				require.Equal(t, tc.want, r.Sequence)
+			}
+			installed := s.uuidMap.get(r.UUID)
+			require.NotNil(t, installed)
+			require.Len(t, installed.GetRouteTargets(), 2)
+			if tc.want == 0 {
+				require.Nil(t, mobilityCommunity(installed))
+			} else {
+				require.Equal(t, tc.want, mobilityCommunity(installed).Sequence)
+			}
+		})
+	}
+}
+
+func TestEVPNMACScopeLocalOwnership(t *testing.T) {
+	s := startEVPNTestServer(t)
+	first := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 41, false))
+	first.MACScope = mobilityScope(t)
+	r, err := s.RestoreEVPNMacPath(first)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	// The exact local NLRI remains owned after a target change.
+	other := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, evpnESI2, evpnMac, netip.Addr{}, []bgp.ExtendedCommunityInterface{mobilityRT(2)}, false))
+	other.MACScope = mobilityScope(t, 2)
+	again, err := s.RestoreEVPNMacPath(other)
+	require.NoError(t, err)
+	require.Nil(t, again)
+	again, err = s.RestoreEVPNMacPathOnSegment(other, table.WireESI(evpnESI2))
+	require.NoError(t, err)
+	require.Nil(t, again)
+	require.True(t, s.HasLocalPath(r.UUID))
+	// Another local path carrying the first path's L3 RT has no floor.
+	next := toPathApiUtil(newEVPNMacPath(t, nil, 2, evpnESI2, 5, false))
+	next.MACScope = mobilityScope(t, 1)
+	_, err = s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{next}})
+	require.NoError(t, err)
+}
+
+func TestEVPNMACScopePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		action       api.CommunityAction_Type
+		target       string
+		peer         uint32
+		scope        []uint32
+		block, floor bool
+	}{
+		{"declared alias", api.CommunityAction_TYPE_ADD, "rt:65000:2", 2, []uint32{1, 2}, true, true},
+		{"other VPN", api.CommunityAction_TYPE_ADD, "rt:65000:2", 2, []uint32{1}, false, false},
+		{"empty", api.CommunityAction_TYPE_ADD, "rt:65000:2", 1, nil, false, false},
+		{"removed", api.CommunityAction_TYPE_REMOVE, "rt:65000:1", 1, []uint32{1}, true, false},
+		{"replaced", api.CommunityAction_TYPE_REPLACE, "rt:65000:2", 1, []uint32{1}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startEVPNTestServer(t)
+			p := newEVPNTestPeer(t, s, "10.1.142.66")
+			remote := newEVPNMacRoutePath(t, p.peerInfo.Load(), 2, evpnESI2, evpnMac, netip.Addr{}, []bgp.ExtendedCommunityInterface{mobilityRT(tc.peer), bgp.NewMacMobilityExtended(7, false)}, false)
+			s.propagateUpdate(p, []*table.Path{remote})
+			ctx := context.Background()
+			pol := &api.Policy{Name: "modify", Statements: []*api.Statement{{
+				Name: "target", Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT, ExtCommunity: &api.CommunityAction{Type: tc.action, Communities: []string{tc.target}}},
+			}}}
+			require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: pol}))
+			a := &api.PolicyAssignment{Name: table.GLOBAL_RIB_NAME, Direction: api.PolicyDirection_POLICY_DIRECTION_IMPORT, Policies: []*api.Policy{{Name: pol.Name}}}
+			require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: a}))
+			local := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, evpnESI1, evpnMac, netip.Addr{}, []bgp.ExtendedCommunityInterface{mobilityRT(1), mobilityRT(900), bgp.NewMacMobilityExtended(5, false)}, false))
+			local.MACScope = mobilityScope(t, tc.scope...)
+			r, err := s.RestoreEVPNMacPath(local)
+			require.NoError(t, err)
+			if tc.block {
+				require.Nil(t, r)
+			} else {
+				require.NotNil(t, r)
+				require.Equal(t, uint32(5), r.Sequence)
+			}
+			paths, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{local}})
+			if tc.floor {
+				require.ErrorContains(t, err, "invalid MAC mobility sequence")
+				tbl, _ := s.globalRib.GetTable(bgp.RF_EVPN)
+				require.Nil(t, tbl.GetDestination(local.Nlri))
+				return
+			}
+			require.NoError(t, err)
+			installed := s.uuidMap.get(paths[0].UUID)
+			require.NotNil(t, installed)
+			require.Equal(t, tc.action == api.CommunityAction_TYPE_ADD, installed.HasRouteTarget(mobilityRT(1)))
+			s.propagateUpdate(p, []*table.Path{remote})
+			require.True(t, s.HasLocalPath(paths[0].UUID))
+		})
+	}
+}
+
+func TestEVPNMACScopeValidation(t *testing.T) {
+	for _, mutate := range []func(*apiutil.Path){
+		func(p *apiutil.Path) { p.PeerASN = 65000 },
+		func(p *apiutil.Path) { p.PeerAddress = netip.MustParseAddr("192.0.2.1") },
+		func(p *apiutil.Path) { p.Family = bgp.RF_IPv4_UC },
+		func(p *apiutil.Path) { p.MACScope.L2RTs[0][0] = 0x40 },
+		func(p *apiutil.Path) { p.MACScope.L2RTs[0][1] = 3 },
+	} {
+		local := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 0, false))
+		local.MACScope = mobilityScope(t, 1)
+		mutate(local)
+		_, err := apiutil2Path(local, false)
+		require.Error(t, err)
+	}
+}
+
+// Stop the winner during publication, while it still holds the MAC
+// bucket. A peer in another BD must not interfere in either order.
+func TestEVPNMACScopeRestoreOrder(t *testing.T) {
+	for _, order := range []string{"peer first", "local first"} {
+		t.Run(order, func(t *testing.T) {
+			s := startEVPNTestServer(t)
+			peer := newEVPNTestPeer(t, s, "10.1.142.66")
+			route := func(rd uint16, target, seq uint32) *table.Path {
+				return newEVPNMacRoutePath(t, peer.peerInfo.Load(), rd, evpnESI2, evpnMac, netip.Addr{},
+					[]bgp.ExtendedCommunityInterface{mobilityRT(target), mobilityRT(900), bgp.NewMacMobilityExtended(seq, false)}, false)
+			}
+			s.propagateUpdate(peer, []*table.Path{route(3, 200, 41)})
+			move := route(2, 150, 7)
+			local := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, bgp.EthernetSegmentIdentifier{}, evpnMac, netip.MustParseAddr("192.0.2.1"),
+				[]bgp.ExtendedCommunityInterface{mobilityRT(150), mobilityRT(900)}, false))
+			local.MACScope = mobilityScope(t, 150)
+			w, err := s.watch(WatchBestPath(false))
+			require.NoError(t, err)
+			t.Cleanup(w.Stop)
+			first, release := make(chan struct{}), make(chan struct{})
+			var published []uuid.UUID
+			var events int
+			s.watcherMu.Lock()
+			w.filters[watchEventTypeBestPath] = func(ev watchEvent) bool {
+				for _, p := range ev.(*watchEventBestPath).PathList {
+					if p.IsLocal() && !p.IsWithdraw {
+						if p.UUID() == nil || !s.HasLocalPath(*p.UUID()) {
+							t.Error("local announcement without a live UUID")
+						} else {
+							published = append(published, *p.UUID())
+						}
+					}
+				}
+				events++
+				if events == 1 {
+					close(first)
+					<-release
+				}
+				return false
+			}
+			s.watcherMu.Unlock()
+			var result *RestoreEVPNMacResponse
+			var restoreErr error
+			runFirst := func() { s.propagateUpdate(peer, []*table.Path{move}) }
+			runSecond := func() { result, restoreErr = s.RestoreEVPNMacPath(local) }
+			if order == "local first" {
+				runFirst, runSecond = runSecond, runFirst
+			}
+			done := make(chan struct{}, 2)
+			go func() { runFirst(); done <- struct{}{} }()
+			select {
+			case <-first:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("first update did not publish")
+			}
+			started := make(chan struct{})
+			go func() { close(started); runSecond(); done <- struct{}{} }()
+			<-started
+			close(release)
+			<-done
+			<-done
+			require.NoError(t, restoreErr)
+			if order == "peer first" {
+				require.Nil(t, result)
+				require.Empty(t, published)
+			} else {
+				require.Len(t, published, 1)
+				require.NotNil(t, result)
+				require.Equal(t, result.UUID, published[0])
+				require.False(t, s.HasLocalPath(result.UUID))
+			}
+		})
+	}
+}
+
+func TestEVPNMACScopeReplacement(t *testing.T) {
+	s := startEVPNTestServer(t)
+	p := newEVPNTestPeer(t, s, "10.1.142.66")
+	local := toPathApiUtil(newEVPNMacPath(t, nil, 1, evpnESI1, 5, false))
+	local.MACScope = mobilityScope(t, 1)
+	req := apiutil.AddPathRequest{Paths: []*apiutil.Path{local}}
+	first, err := s.AddPath(req)
+	require.NoError(t, err)
+	local.MACScope = mobilityScope(t)
+	second, err := s.AddPath(req)
+	require.NoError(t, err)
+	require.False(t, s.HasLocalPath(first[0].UUID))
+	peer := newEVPNMacPath(t, p.peerInfo.Load(), 2, evpnESI2, 7, false)
+	s.propagateUpdate(p, []*table.Path{peer})
+	require.True(t, s.HasLocalPath(second[0].UUID))
+	local.MACScope = mobilityScope(t, 1)
+	_, err = s.AddPath(req)
+	require.ErrorContains(t, err, "invalid MAC mobility sequence")
+	require.True(t, s.HasLocalPath(second[0].UUID))
+	// A delete must not perform an advertisement's sequence check.
+	require.NoError(t, s.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{local}}))
+	require.False(t, s.HasLocalPath(second[0].UUID))
+}
+
+func TestEVPNMACScopeNoTargets(t *testing.T) {
+	s := startEVPNTestServer(t)
+	local := toPathApiUtil(newEVPNMacRoutePath(t, nil, 1, evpnESI1, evpnMac, netip.Addr{}, nil, false))
+	local.MACScope = mobilityScope(t, 1)
+	_, err := s.RestoreEVPNMacPath(local)
+	require.ErrorContains(t, err, "missing route target")
+	a, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{local}})
+	require.NoError(t, err)
+	require.Nil(t, mobilityCommunity(s.uuidMap.get(a[0].UUID)))
+
+	pol := &api.Policy{Name: "strip", Statements: []*api.Statement{{
+		Name: "remove", Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT, ExtCommunity: &api.CommunityAction{Type: api.CommunityAction_TYPE_REMOVE, Communities: []string{"rt:65000:1"}}},
+	}}}
+	ctx := context.Background()
+	require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: pol}))
+	assignment := &api.PolicyAssignment{Name: table.GLOBAL_RIB_NAME, Direction: api.PolicyDirection_POLICY_DIRECTION_IMPORT, Policies: []*api.Policy{{Name: pol.Name}}}
+	require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: assignment}))
+	local = toPathApiUtil(newEVPNMacPath(t, nil, 2, evpnESI1, 5, false))
+	local.MACScope = mobilityScope(t, 1)
+	r, err := s.RestoreEVPNMacPath(local)
+	require.NoError(t, err)
+	require.Nil(t, r)
 }

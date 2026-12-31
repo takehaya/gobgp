@@ -1503,3 +1503,101 @@ func TestTableUpdateWithCollidingKeys(t *testing.T) {
 		assert.Equal(t, b.String(), dests[0].GetNlri().String())
 	}
 }
+
+func macScopeTarget(n uint32) *bgp.TwoOctetAsSpecificExtended {
+	return bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 64512, n, true)
+}
+
+func setTestMACScope(t testing.TB, p *Path, ids ...uint32) {
+	t.Helper()
+	var keys [][8]byte
+	for _, n := range ids {
+		wire, err := macScopeTarget(n).Serialize()
+		require.NoError(t, err)
+		keys = append(keys, [8]byte(wire))
+	}
+	require.NoError(t, p.SetMACScope(keys))
+}
+
+func TestMACScopeIndex(t *testing.T) {
+	a, b := macScopeTarget(1), macScopeTarget(2)
+	mac, err := net.ParseMAC(macIndexTestAddress)
+	require.NoError(t, err)
+	tbl := NewTable(logger, bgp.RF_EVPN)
+	update := func(p *Path) { tbl.update(p, oc.RouteSelectionOptionsConfig{}) }
+	local := func(id uint32, scope ...uint32) *Path {
+		p := macIndexTestPath(t, nil, 1, id, a, b)
+		setTestMACScope(t, p, scope...)
+		return p
+	}
+	peer := macIndexTestPath(t, &PeerInfo{Address: netip.MustParseAddr("192.0.2.2")}, 1, 0, a, b)
+	peer.MarkStale(true)
+	first, second := local(1, 1, 2), local(2, 2)
+	update(first)
+	update(second)
+	update(peer)
+	require.ElementsMatch(t, []*Path{first, second}, tbl.MACMobilityPaths(peer, peer.GetRouteTargets()))
+	require.Equal(t, []*Path{first}, tbl.MACMobilityPaths(peer, []bgp.ExtendedCommunityInterface{a}))
+	require.ElementsMatch(t, []*Path{first, peer}, tbl.MACMobilityPaths(local(3, 1), first.GetRouteTargets()))
+	require.Len(t, tbl.GetKnownPathListWithMac(GLOBAL_RIB_NAME, 0, a, mac, false), 3)
+
+	// A scope-only replacement removes one key, leaving its sibling's
+	// key active and the stale received path in the full index.
+	update(local(1))
+	require.Empty(t, tbl.localMACIndex.Get(a, mac))
+	require.Len(t, tbl.localMACIndex.Get(b, mac), 1)
+	require.Equal(t, []*Path{second}, tbl.MACMobilityPaths(peer, peer.GetRouteTargets()))
+	changed := macIndexTestPath(t, nil, 1, 2, a)
+	setTestMACScope(t, changed, 1, 2)
+	update(changed)
+	require.Empty(t, tbl.localMACIndex.Get(b, mac))
+	require.Len(t, tbl.localMACIndex.Get(a, mac), 1)
+	update(macIndexTestWithdrawal(changed))
+	require.Empty(t, tbl.localMACIndex.mp)
+	require.Len(t, tbl.macIndex.Get(a, mac), 1)
+	update(peer.Clone(false))
+	require.Empty(t, tbl.localMACIndex.mp)
+
+	// Build a snapshot, then replace the destination.
+	snapshot := NewTable(logger, bgp.RF_EVPN, newDestination(first.GetNlri(), 0, first, peer))
+	snapshot.setDestination(newDestination(second.GetNlri(), 0, second, peer))
+	require.Empty(t, snapshot.localMACIndex.Get(a, mac))
+	require.Equal(t, []*Path{second}, snapshot.MACMobilityPaths(peer, peer.GetRouteTargets()))
+}
+
+func TestMACScopeIndexChurn(t *testing.T) {
+	const domains = 4096
+	tbl := NewTable(logger, bgp.RF_EVPN)
+	shared := macScopeTarget(0)
+	peer := macIndexTestPath(t, &PeerInfo{Address: netip.MustParseAddr("192.0.2.2")}, domains+1, 0, shared, macScopeTarget(1))
+	mac := evpnMACAddress(peer.GetNlri())
+	paths := make([]*Path, domains)
+	for i := range paths {
+		id := uint32(i + 1)
+		paths[i] = macIndexTestPath(t, nil, id, 0, shared, macScopeTarget(id))
+		setTestMACScope(t, paths[i], id)
+	}
+	for round := range 3 {
+		for _, p := range paths {
+			tbl.update(p.Clone(false), oc.RouteSelectionOptionsConfig{})
+		}
+		// Count destinations before path filtering. Looking up the IP-VRF
+		// in the full index would visit every local MAC in the tenant.
+		full := len(tbl.macIndex.Get(shared, mac))
+		visits := 0
+		for _, rt := range peer.GetRouteTargets() {
+			key, err := macRouteTargetKey(rt)
+			require.NoError(t, err)
+			tbl.walkMAC(tbl.localMACIndex, macKeyHash(key, mac), func(*destination) { visits++ })
+		}
+		require.Equal(t, domains, full)
+		require.Equal(t, 1, visits)
+		require.Len(t, tbl.MACMobilityPaths(peer, peer.GetRouteTargets()), 1)
+		t.Logf("round %d: shared RT destinations %d, inbound visits %d", round+1, full, visits)
+		for _, p := range paths {
+			tbl.update(macIndexTestWithdrawal(p), oc.RouteSelectionOptionsConfig{})
+		}
+		require.Empty(t, tbl.localMACIndex.mp)
+		require.Empty(t, tbl.macIndex.mp)
+	}
+}

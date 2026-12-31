@@ -101,8 +101,20 @@ type LookupPrefix struct {
 	LookupOption
 }
 
+// EVPNMACScope declares which Route Targets of a local MAC/IP
+// advertisement identify its MAC-VRF. L2RTs contains the eight wire
+// octets of each such target, including any aliases added by import
+// policy. Only targets present after import contribute to the sequence
+// and inbound moves. Restores also check the original L2 targets.
+type EVPNMACScope struct {
+	L2RTs [][8]byte
+}
+
 // used by server.WatchEventMessages API
 type Path struct {
+	// MACScope is local input only. Nil preserves all-target mobility.
+	// An empty scope excludes the route from MAC mobility.
+	MACScope           *EVPNMACScope `json:"-"`
 	Family             bgp.Family
 	Nlri               bgp.NLRI                     `json:"nlri"`
 	Age                int64                        `json:"age"`

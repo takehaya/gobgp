@@ -104,9 +104,14 @@ type originInfo struct {
 	noImplicitWithdraw bool
 	isFromExternal     bool
 	eor                bool
-	// uuid is set only for a path added by AddPath. It is a pointer so that
-	// the other paths need no more memory.
-	uuid *uuid.UUID
+	// Keep optional AddPath metadata off received routes. Policy clones
+	// share the original's UUID and immutable mobility scope.
+	local *localPathInfo
+}
+
+type localPathInfo struct {
+	id       *uuid.UUID
+	macScope []uint64 // nil means every RT, non-nil and empty means none
 }
 
 type RpkiValidationReasonType string
@@ -574,12 +579,53 @@ func (path *Path) SetIsFromExternal(y bool) {
 // UUID returns the UUID that AddPath gave to the path, or nil. The copies of
 // a path have the same UUID.
 func (path *Path) UUID() *uuid.UUID {
-	return path.OriginInfo().uuid
+	if info := path.OriginInfo().local; info != nil {
+		return info.id
+	}
+	return nil
 }
 
 // SetUUID must be called before the path is added to a table.
 func (path *Path) SetUUID(id uuid.UUID) {
-	path.OriginInfo().uuid = &id
+	path.localInfo().id = &id
+}
+
+func (path *Path) localInfo() *localPathInfo {
+	info := path.OriginInfo()
+	if info.local == nil {
+		info.local = &localPathInfo{}
+	}
+	return info.local
+}
+
+// SetMACScope copies the declared MAC-VRF Route Targets before the path
+// enters policy or a table. A policy may add one of these targets later.
+func (path *Path) SetMACScope(rts [][8]byte) error {
+	keys := make([]uint64, len(rts))
+	for i, rt := range rts {
+		if bgp.ExtendedCommunityAttrType(rt[0]) > bgp.EC_TYPE_TRANSITIVE_FOUR_OCTET_AS_SPECIFIC ||
+			bgp.ExtendedCommunityAttrSubType(rt[1]) != bgp.EC_SUBTYPE_ROUTE_TARGET {
+			return bgp.ErrInvalidRouteTarget
+		}
+		keys[i] = binary.BigEndian.Uint64(rt[:])
+	}
+	slices.Sort(keys)
+	path.localInfo().macScope = slices.Compact(keys)
+	return nil
+}
+
+func (path *Path) HasMACScope() bool {
+	info := path.OriginInfo().local
+	return info != nil && info.macScope != nil
+}
+
+func (path *Path) allowsMACRT(key uint64) bool {
+	info := path.OriginInfo().local
+	if info == nil || info.macScope == nil {
+		return true
+	}
+	_, ok := slices.BinarySearch(info.macScope, key)
+	return ok
 }
 
 func (path *Path) GetFamily() bgp.Family {

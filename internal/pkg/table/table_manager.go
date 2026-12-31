@@ -400,7 +400,7 @@ func (manager *TableManager) handleMacMobility(path *Path) []*Path {
 		return nil
 	}
 
-	f := func(p *Path) (bgp.EthernetSegmentIdentifier, uint32, net.HardwareAddr, int, netip.Addr) {
+	f := func(p *Path) (bgp.EthernetSegmentIdentifier, int, netip.Addr) {
 		nlri := p.GetNlri().(*bgp.EVPNNLRI)
 		d := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute)
 		ecs := p.GetExtCommunities()
@@ -411,36 +411,25 @@ func (manager *TableManager) handleMacMobility(path *Path) []*Path {
 				break
 			}
 		}
-		return d.ESI, d.ETag, d.MacAddress, seq, p.GetSource().Address
+		return d.ESI, seq, p.GetSource().Address
 	}
-	e1, et1, m1, s1, i1 := f(path)
+	e1, s1, i1 := f(path)
 
-	// Extract the route targets to scope the lookup to the MAC-VRF with the MAC address.
-	// This will help large EVPN instances where a single MAC is present in a lot of MAC-VRFs (e.g.
-	// an anycast router).
-	// A route may have multiple route targets, to target multiple MAC-VRFs (e.g. in both an L2VNI
-	// and L3VNI in the VXLAN case).
-	var paths []*Path
-	for _, ec := range path.GetRouteTargets() {
-		paths = append(paths, manager.GetPathListWithMac(GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, ec, m1)...)
-	}
-
+	// Update already holds the manager read lock.
+	paths := manager.tables[bgp.RF_EVPN].MACMobilityPaths(path, path.GetRouteTargets())
 	for _, path2 := range paths {
-		if !path2.IsLocal() || path2.GetNlri().(*bgp.EVPNNLRI).RouteType != bgp.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT {
-			continue
-		}
 		// A local static MAC is not moved, whatever the received route
 		// carries.
 		if path2.IsStickyMac() {
 			continue
 		}
-		e2, et2, m2, s2, i2 := f(path2)
+		e2, s2, i2 := f(path2)
 		// Two zero ESIs are equal here, unlike in SameEthernetSegment. An
 		// embedding application may advertise a host attached to two PEs
 		// with ESI 0, and both routes must stay. RFC 7432 section 5 says
 		// "ESI 0 denotes a single-homed site", so a restore must not assume
 		// a shared segment and take the MAC from the other PE.
-		if et1 == et2 && bytes.Equal(m1, m2) && WireESI(e1) != WireESI(e2) {
+		if WireESI(e1) != WireESI(e2) {
 			if s1 > s2 || s1 == s2 && i1.Compare(i2) < 0 {
 				pathList = append(pathList, path2.Clone(true))
 			}
